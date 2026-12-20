@@ -24,7 +24,14 @@ from agent.auth import AuthManager, render_login_html
 from agent.config import AGENT_HOST, AGENT_PORT, TLS_DIR
 from agent.crypto_vault import ensure_local_tls_certificate
 
-UI_INDEX = BASE_DIR / "agent_ui" / "index.html"
+UI_DIR = BASE_DIR / "agent_ui"
+UI_INDEX = UI_DIR / "index.html"
+STATIC_MIME_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+}
 
 
 def make_handler(agent: ThermalAIAgent, auth: AuthManager):
@@ -111,6 +118,23 @@ def make_handler(agent: ThermalAIAgent, auth: AuthManager):
                     self.send_error(HTTPStatus.NOT_FOUND, "UI nao encontrada")
                     return
                 self._send_html(UI_INDEX.read_bytes())
+                return
+
+            if path.startswith("/static/"):
+                fname = Path(path.replace("/static/", "")).name
+                fpath = UI_DIR / fname
+                ctype = STATIC_MIME_TYPES.get(fpath.suffix.lower())
+                if not ctype or not fpath.exists() or not fpath.is_file():
+                    self.send_error(HTTPStatus.NOT_FOUND, "Arquivo estatico nao encontrado")
+                    return
+                data = fpath.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-cache")
+                self._send_security_headers()
+                self.end_headers()
+                self.wfile.write(data)
                 return
 
             if path == "/api/state":
