@@ -1,8 +1,4 @@
-"""
-Configurações centrais, perfis térmicos e constantes de segurança do Agente de IA.
-Calibrado automaticamente para o hardware detectado na Fase 1:
-Lenovo IdeaPad Slim 3 15IRH10 (83NS) | Intel Core i5-13420H | 8 GB DDR5 | Intel UHD | SSD Micron 512 GB.
-"""
+"""Constantes, caminhos, limites térmicos e perfis de energia do agente."""
 
 from __future__ import annotations
 
@@ -24,44 +20,41 @@ AGENT_PORT = 8765
 REPORTER_HOST = "127.0.0.1"
 REPORTER_PORT = 8788
 
-# GUIDs oficiais do Windows powercfg (Subgrupo do Processador)
+# GUIDs do subgrupo de processador do Windows powercfg
 POWERCFG_SUB_PROCESSOR = "54533251-82be-4824-96c1-47b60b740d00"
 POWERCFG_PROCTHROTTLEMIN = "893dee8e-2bef-41e0-89c6-b55d0929964c"
 POWERCFG_PROCTHROTTLEMAX = "bc5038f7-23e0-4960-96da-33abaf5935ec"
 POWERCFG_PERFBOOSTMODE = "be337238-0d82-4146-a960-4f3749d470c7"
-POWERCFG_SYSTEM_COOLING = "94d3a615-a299-4a57-a6a4-6f8113be2477"
 
-# Valores do PERFBOOSTMODE (Turbo Boost no Windows)
-# 0 = Disabled, 1 = Enabled, 2 = Aggressive, 3 = Efficient Enabled, 4 = Efficient Aggressive
+# Valores aceitos em PERFBOOSTMODE (0=desligado, 3=eficiente, 4=eficiente agressivo)
 BOOST_DISABLED = 0
 BOOST_EFFICIENT_ENABLED = 3
 BOOST_EFFICIENT_AGGRESSIVE = 4
-BOOST_AGGRESSIVE = 2
 
-# Modos Lenovo SmartFan (LENOVO_GAMEZONE_DATA.SetSmartFanMode)
+# Modos do método WMI LENOVO_GAMEZONE_DATA.SetSmartFanMode
 LENOVO_FAN_QUIET = 1
 LENOVO_FAN_BALANCED = 2
 LENOVO_FAN_PERFORMANCE = 3
 
-# === GUARDRAILS TÉRMICOS RÍGIDOS ===
+# Máscaras de afinidade para Intel Core i5-13420H (4 P-Cores = 0..7, 4 E-Cores = 8..11)
+ALL_CORES_MASK = 0x0FFF
+PCORE_AFFINITY_MASK = 0x00FF
+ECORE_AFFINITY_MASK = 0x0F00
+
+# Limites do failsafe térmico (histerese evita liga/desliga constante)
 FAILSAFE_TEMP_C = 85.0
 FAILSAFE_EXTREME_TEMP_C = 92.0
 FAILSAFE_RELEASE_TEMP_C = 74.0
 FAILSAFE_SUSTAINED_SECONDS = 12.0
 FAILSAFE_RELEASE_SECONDS = 20.0
 
-# Histerese de transição entre perfis (evita oscilação brusca)
 PROFILE_SWITCH_COOLDOWN_SEC = 18.0
-TEMP_WARM_THRESHOLD_C = 72.0
-TEMP_COOL_THRESHOLD_C = 60.0
-
-# Cadências leves de telemetria (baixo consumo de CPU/RAM)
 FAST_POLL_INTERVAL_SEC = 3.0
 DEEP_POLL_INTERVAL_SEC = 9.0
 HEALTH_EVAL_INTERVAL_SEC = 30.0
-BATTERY_REPORT_INTERVAL_SEC = 1800.0  # 30 min
+BATTERY_REPORT_INTERVAL_SEC = 1800.0
 
-# Processos protegidos do sistema (JAMAIS reduzir prioridade, suspender ou encerrar)
+# Processos essenciais do Windows e do próprio agente que não devem ser alterados
 PROTECTED_PROCESSES = frozenset(
     {
         "system",
@@ -93,7 +86,6 @@ PROTECTED_PROCESSES = frozenset(
     }
 )
 
-# Classificação de aplicativos em primeiro plano para o Motor de IA Adaptativo
 APP_CATEGORIES = {
     "gaming": {
         "valorant.exe", "cs2.exe", "gta5.exe", "fortniteclient-win64-shipping.exe",
@@ -121,7 +113,6 @@ APP_CATEGORIES = {
     },
 }
 
-# Vilões clássicos em segundo plano (candidatos a redução de prioridade quando em background e consumindo CPU)
 BACKGROUND_THROTTLE_CANDIDATES = frozenset(
     {
         "onedrive.exe",
@@ -167,7 +158,7 @@ PROFILES: dict[str, ThermalProfile] = {
     "quiet": ThermalProfile(
         id="quiet",
         name="Modo Frio / Silencioso",
-        description="Foco máximo em temperatura baixa, silêncio e vida útil. Desativa Turbo Boost agressivo e limita teto da CPU.",
+        description="Mantém temperatura e ruído baixos, desligando Turbo Boost agressivo e limitando teto da CPU.",
         max_proc_ac=80,
         max_proc_dc=65,
         min_proc_ac=5,
@@ -183,7 +174,7 @@ PROFILES: dict[str, ThermalProfile] = {
     "balanced": ThermalProfile(
         id="balanced",
         name="Modo Equilibrado (Fluxo Ideal)",
-        description="Equilibra temperatura, silêncio e responsividade moldando energia e prioridades conforme o app em foco.",
+        description="Ajusta energia e prioridades conforme o aplicativo em foco sem desperdiçar bateria nem aquecer à toa.",
         max_proc_ac=95,
         max_proc_dc=80,
         min_proc_ac=5,
@@ -199,7 +190,7 @@ PROFILES: dict[str, ThermalProfile] = {
     "performance": ThermalProfile(
         id="performance",
         name="Modo Desempenho Máximo",
-        description="Libera potência controlada para jogos, IDEs pesadas e renderização, respeitando teto térmico seguro (85 °C).",
+        description="Libera potência para jogos, IDEs pesadas e renderização respeitando o teto térmico de 85 °C.",
         max_proc_ac=100,
         max_proc_dc=90,
         min_proc_ac=10,

@@ -1,5 +1,14 @@
 let schedState = { enabled: true, interval_minutes: 30 };
 
+function esc(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
@@ -20,12 +29,7 @@ function drawHistoryChart(history) {
     svg.innerHTML = '<text x="24" y="105" fill="#64748b" font-size="13">Aguardando mais amostras históricas...</text>';
     return;
   }
-  const W = 700;
-  const H = 210;
-  const pL = 34;
-  const pR = 14;
-  const pT = 14;
-  const pB = 20;
+  const W = 700, H = 210, pL = 34, pR = 14, pT = 14, pB = 20;
   const n = history.length;
   const x = (i) => pL + (i / (n - 1)) * (W - pL - pR);
   const y = (v) => H - pB - (Math.max(0, Math.min(100, v || 0)) / 100) * (H - pT - pB);
@@ -42,10 +46,9 @@ function drawHistoryChart(history) {
 
   const poly = (key, color, width, fillGrad) => {
     const pts = history.map((s, i) => `${x(i).toFixed(1)},${y(s[key]).toFixed(1)}`).join(' ');
-    let area = '';
-    if (fillGrad) {
-      area = `<polygon points="${x(0).toFixed(1)},${H - pB} ${pts} ${x(n - 1).toFixed(1)},${H - pB}" fill="url(#${fillGrad})" />`;
-    }
+    const area = fillGrad
+      ? `<polygon points="${x(0).toFixed(1)},${H - pB} ${pts} ${x(n - 1).toFixed(1)},${H - pB}" fill="url(#${fillGrad})" />`
+      : '';
     return area + `<polyline fill="none" stroke="${color}" stroke-width="${width}" stroke-linejoin="round" points="${pts}" />`;
   };
 
@@ -74,15 +77,14 @@ function render(d) {
   const st = d.stats || {};
   const latest = d.latest || {};
 
-  document.getElementById('machine-title').textContent = `${m.manufacturer || ''} ${m.family || 'Notebook'}`;
+  document.getElementById('machine-title').textContent = `${m.manufacturer || ''} ${m.family || 'Notebook'}`.trim();
   document.getElementById('machine-spec').textContent =
     `Modelo ${m.model || '--'} • BIOS ${m.bios || '--'} • ${m.cpu || '--'} • ${m.gpu || '--'} • ${m.ssd || '--'}`;
   document.getElementById('last-update').textContent = `Atualizado: ${d.generated_at_local || '--'}`;
 
   const score = Number(h.overall_score || 0);
-  const circ = 402.1;
   const arc = document.getElementById('gauge-arc');
-  arc.style.strokeDashoffset = (circ * (1 - Math.max(0, Math.min(100, score)) / 100)).toFixed(1);
+  arc.style.strokeDashoffset = (402.1 * (1 - Math.max(0, Math.min(100, score)) / 100)).toFixed(1);
   const col = statusColor(h.overall_status);
   document.getElementById('g-stop1').setAttribute('stop-color', col);
   document.getElementById('g-stop2').setAttribute('stop-color', h.overall_status === 'saudavel' ? '#38bdf8' : col);
@@ -98,21 +100,19 @@ function render(d) {
   pill.className = 'gauge-status ' + (alerts.some((a) => a.severity === 'alta') ? 'st-critico' : alerts.length ? 'st-atencao' : 'st-saudavel');
 
   const ac = document.getElementById('alerts-container');
-  if (!alerts.length) {
-    ac.innerHTML = '<div class="alert-item" style="border-left:4px solid var(--emerald);"><div class="alert-comp" style="color:#6ee7b7;">Hardware operando dentro dos limites nominais</div><div class="alert-detail" style="margin-top:4px;">O monitor contínuo avisará imediatamente aqui e nos relatórios periódicos se alguma peça apresentar degradação ou gargalo severo.</div></div>';
-  } else {
-    ac.innerHTML = alerts.map((a) => `
-      <div class="alert-item ${a.severity}">
+  ac.innerHTML = !alerts.length
+    ? '<div class="alert-item" style="border-left:4px solid var(--emerald);"><div class="alert-comp" style="color:#6ee7b7;">Hardware dentro dos limites nominais</div><div class="alert-detail" style="margin-top:4px;">Qualquer peça próxima do desgaste crítico ou gargalo será sinalizada aqui.</div></div>'
+    : alerts.map((a) => `
+      <div class="alert-item ${esc(a.severity)}">
         <div class="alert-top">
-          <span class="alert-comp">${a.component}</span>
-          <span class="gauge-status ${a.severity === 'alta' ? 'st-critico' : 'st-atencao'}">${a.urgency}</span>
+          <span class="alert-comp">${esc(a.component)}</span>
+          <span class="gauge-status ${a.severity === 'alta' ? 'st-critico' : 'st-atencao'}">${esc(a.urgency)}</span>
         </div>
-        <div class="alert-headline">${a.headline}</div>
-        <div class="alert-detail">${a.detail}</div>
-        <div class="alert-part"><strong>Peça / Ação recomendada:</strong> ${a.suggested_part}</div>
+        <div class="alert-headline">${esc(a.headline)}</div>
+        <div class="alert-detail">${esc(a.detail)}</div>
+        <div class="alert-part"><strong>Peça / Ação recomendada:</strong> ${esc(a.suggested_part)}</div>
       </div>
     `).join('');
-  }
 
   document.getElementById('stat-temp').textContent = st.temp_avg_c != null ? `${st.temp_avg_c} °C` : '-- °C';
   document.getElementById('stat-temp-sub').textContent = `Pico ${st.temp_max_c ?? '--'} °C • Throttling: ${st.throttle_events ?? 0}`;
@@ -132,20 +132,20 @@ function render(d) {
       segs += `<div class="seg" style="background:${i < filled ? colC : 'rgba(148,163,184,0.14)'}"></div>`;
     }
     const chips = Object.entries(c.metrics || {}).map(([k, v]) =>
-      `<span class="kv-chip">${k.replace(/_/g, ' ')}: <strong>${v}</strong></span>`
+      `<span class="kv-chip">${esc(k.replace(/_/g, ' '))}: <strong>${esc(v)}</strong></span>`
     ).join('');
     return `
       <div class="comp-card">
         <div class="comp-head">
           <div>
-            <div class="comp-title">${c.name}</div>
-            <div class="comp-model">${c.model}</div>
+            <div class="comp-title">${esc(c.name)}</div>
+            <div class="comp-model">${esc(c.model)}</div>
           </div>
-          <div class="comp-score" style="color:${colC}">${c.score}<span>/100</span></div>
+          <div class="comp-score" style="color:${colC}">${Number(c.score) || 0}<span>/100</span></div>
         </div>
         <div class="seg-bar">${segs}</div>
         <div class="kv-grid">${chips}</div>
-        <div class="comp-rec">${c.recommendation}</div>
+        <div class="comp-rec">${esc(c.recommendation)}</div>
       </div>
     `;
   }).join('');
@@ -162,10 +162,10 @@ function render(d) {
       <span class="panel-sub">${(b.sessions || []).length} sessão(ões) registrada(s)</span>
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;font-size:0.82rem;color:var(--ink-2);">
-      <div><strong style="color:var(--amber);">Antes (Baseline):</strong><br>${base ? `Temp ${base.avg_temp_c ?? '--'} °C • RAM ${base.avg_ram_pct ?? '--'}% • Clock ${base.avg_cpu_freq_mhz ?? '--'} MHz` : 'Sem baseline'}</div>
-      <div><strong style="color:var(--emerald);">Depois (Otimizado):</strong><br>${opt ? `Temp ${opt.avg_temp_c ?? '--'} °C • RAM ${opt.avg_ram_pct ?? '--'}% • Clock ${opt.avg_cpu_freq_mhz ?? '--'} MHz` : 'Inicie uma captura no Agente IA para comparar'}</div>
+      <div><strong style="color:var(--amber);">Antes (Baseline):</strong><br>${base ? `Temp ${esc(base.avg_temp_c ?? '--')} °C • RAM ${esc(base.avg_ram_pct ?? '--')}% • Clock ${esc(base.avg_cpu_freq_mhz ?? '--')} MHz` : 'Sem baseline'}</div>
+      <div><strong style="color:var(--emerald);">Depois (Otimizado):</strong><br>${opt ? `Temp ${esc(opt.avg_temp_c ?? '--')} °C • RAM ${esc(opt.avg_ram_pct ?? '--')}% • Clock ${esc(opt.avg_cpu_freq_mhz ?? '--')} MHz` : 'Inicie uma captura no Agente IA para comparar'}</div>
     </div>
-    ${deltas.avg_temp_delta_c != null ? `<div style="margin-top:8px;font-size:0.82rem;color:#6ee7b7;font-weight:600;">Ganho medido: Temp ${deltas.avg_temp_delta_c > 0 ? '+' : ''}${deltas.avg_temp_delta_c} °C | RAM ${deltas.avg_ram_delta_pct ?? '--'}%</div>` : ''}
+    ${deltas.avg_temp_delta_c != null ? `<div style="margin-top:8px;font-size:0.82rem;color:#6ee7b7;font-weight:600;">Ganho medido: Temp ${deltas.avg_temp_delta_c > 0 ? '+' : ''}${esc(deltas.avg_temp_delta_c)} °C | RAM ${esc(deltas.avg_ram_delta_pct ?? '--')}%</div>` : ''}
   `;
 
   if (d.scheduler) {
@@ -181,12 +181,12 @@ function render(d) {
   rl.innerHTML = reps.length ? reps.map((r) => `
     <div class="rep-row">
       <div>
-        <strong>${r.generated_at} • Score ${r.overall_score}/100</strong>
-        <small>Temp ${r.temp_avg_c ?? '--'} °C • RAM ${r.ram_avg_pct ?? '--'}% • ${r.alerts_count} alerta(s)</small>
+        <strong>${esc(r.generated_at)} • Score ${esc(r.overall_score)}/100</strong>
+        <small>Temp ${esc(r.temp_avg_c ?? '--')} °C • RAM ${esc(r.ram_avg_pct ?? '--')}% • ${Number(r.alerts_count) || 0} alerta(s)</small>
       </div>
       <div class="rep-links">
-        <a href="/reports/${r.html_file}" target="_blank">HTML / PDF</a>
-        <a href="/reports/${r.md_file}" target="_blank">MD</a>
+        <a href="/reports/${encodeURIComponent(r.html_file)}" target="_blank">HTML / PDF</a>
+        <a href="/reports/${encodeURIComponent(r.md_file)}" target="_blank">MD</a>
       </div>
     </div>
   `).join('') : '<div class="panel-sub">Nenhum relatório salvo ainda.</div>';
@@ -195,10 +195,13 @@ function render(d) {
 async function loadDashboard() {
   try {
     const res = await fetch('/api/dashboard');
-    const data = await res.json();
-    render(data);
+    if (res.status === 401) {
+      window.location.href = '/login';
+      return;
+    }
+    render(await res.json());
   } catch (e) {
-    // Silencioso durante reconexão
+    // Reconexão automática no próximo tick
   }
 }
 
@@ -220,7 +223,7 @@ async function updateScheduler() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ interval_minutes: mins, enabled: schedState.enabled }),
   });
-  toast(`Relatórios constantes configurados a cada ${mins} min.`);
+  toast(`Relatórios configurados a cada ${mins} min.`);
   loadDashboard();
 }
 
@@ -230,7 +233,7 @@ async function toggleScheduler() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ enabled: !schedState.enabled }),
   });
-  toast(!schedState.enabled ? 'Agendador automático ATIVADO.' : 'Agendador automático PAUSADO.');
+  toast(!schedState.enabled ? 'Agendador ativado.' : 'Agendador pausado.');
   loadDashboard();
 }
 

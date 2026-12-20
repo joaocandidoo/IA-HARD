@@ -1,18 +1,10 @@
-"""
-Regras Rígidas de Segurança (Guardrails):
-1. Failsafe Térmico >= 85 °C sustentado (prioriza resfriamento máximo + redução de carga).
-2. Modo Simulação (Dry-Run) por padrão — mostra o plano antes de aplicar.
-3. Aprovação Humana (Human-in-the-Loop) obrigatória para registro, voltagem, TDP e encerramento de processos desconhecidos.
-4. Bloqueio absoluto contra desligar ventoinhas ou desativar proteções térmicas nativas.
-5. Snapshot original & Restauração Padrão de Fábrica (1 clique / 1 comando).
-"""
+"""Guardrails de segurança: failsafe térmico, modo dry-run, aprovação humana e restauração."""
 
 from __future__ import annotations
 
 import re
-import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from .config import (
@@ -28,9 +20,8 @@ from .config import (
     PROTECTED_PROCESSES,
 )
 from .storage import AgentStorage
-from .win32_native import is_admin
+from .win32_native import is_admin, run_command, run_powershell
 
-# Ações PROIBIDAS em qualquer circunstância
 HARD_FORBIDDEN_ACTIONS = frozenset(
     {
         "disable_fans",
@@ -41,7 +32,6 @@ HARD_FORBIDDEN_ACTIONS = frozenset(
     }
 )
 
-# Ações que EXIGEM aprovação humana explícita (Human-in-the-Loop)
 HITL_REQUIRED_TYPES = frozenset(
     {
         "registry_edit",
@@ -79,35 +69,20 @@ class SafetyGuardrails:
         self.failsafe = ThermalFailsafeState()
         self._ensure_factory_snapshot()
 
-    def _run_powercfg_read(self, args: list[str]) -> str:
-        try:
-            proc = subprocess.run(
-                ["powercfg", *args],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-            )
-            return proc.stdout.strip()
-        except Exception:
-            return ""
-
     def capture_current_system_state(self) -> dict[str, Any]:
-        """Captura o estado atual de energia/processador para reversibilidade total."""
-        active_raw = self._run_powercfg_read(["/getactivescheme"])
+        """Lê plano de energia e limites atuais do processador para permitir restauração exata."""
+        _, active_raw, _ = run_command(["powercfg", "/getactivescheme"])
         guid_match = re.search(r"([0-9a-fA-F-]{36})", active_raw)
         active_guid = guid_match.group(1) if guid_match else "SCHEME_BALANCED"
 
-        proc_query = self._run_powercfg_read(["/query", "SCHEME_CURRENT", POWERCFG_SUB_PROCESSOR])
+        _, proc_query, _ = run_command(["powercfg", "/query", "SCHEME_CURRENT", POWERCFG_SUB_PROCESSOR])
 
         def parse_setting(guid: str) -> dict[str, int | None]:
             idx = proc_query.lower().find(guid.lower())
             if idx == -1:
                 return {"ac": None, "dc": None}
-            snippet = proc_query[idx : idx + 700]
-            hexes = re.findall(r"0x([0-9a-fA-F]{8})", snippet)
-            # Os dois últimos valores hex do bloco são AC e DC atuais
+            # Os dois últimos hex do bloco retornado pelo powercfg correspondem a AC e DC
+            hexes = re.findall(r"0x([0-9a-fA-F]{8})", proc_query[idx : idx + 700])
             if len(hexes) >= 2:
                 return {"ac": int(hexes[-2], 16), "dc": int(hexes[-1], 16)}
             return {"ac": None, "dc": None}
@@ -118,64 +93,56 @@ class SafetyGuardrails:
             "procthrottlemin": parse_setting(POWERCFG_PROCTHROTTLEMIN),
             "procthrottlemax": parse_setting(POWERCFG_PROCTHROTTLEMAX),
             "perfboostmode": parse_setting(POWERCFG_PERFBOOSTMODE),
-            "lenovo_fan_mode": 2,  # Balanced padrão Lenovo
+            "lenovo_fan_mode": 2,
             "is_admin_when_captured": is_admin(),
         }
 
     def _ensure_factory_snapshot(self) -> None:
         if self.storage.get_original_factory_snapshot() is None:
-            snap = self.capture_current_system_state()
-            self.storage.save_factory_snapshot(snap, is_original=True)
+            self.storage.save_factory_snapshot(self.capture_current_system_state(), is_original=True)
+
+    def _trigger_failsafe(self, temp_c: float, reason: str) -> tuple[bool, str]:
+        self.failsafe.active = True
+        self.failsafe.trigger_temp_c = temp_c
+        self.failsafe.events_count += 1
+        self.failsafe.cool_since = None
+        self.failsafe.last_reason = reason
+        return True, reason
 
     def evaluate_failsafe(self, temp_c: float | None, throttle_reasons: int = 0) -> tuple[bool, str]:
-        """
-        Avalia condição do Failsafe Térmico (>= 85 °C sustentado por 12s ou >= 92 °C imediato).
-        Retorna (mudou_estado, mensagem).
-        """
+        """Dispara failsafe acima de 85 °C sustentado (12s) ou 92 °C imediato; só libera <= 74 °C."""
         if temp_c is None:
             return False, ""
 
         now = time.monotonic()
-
         if not self.failsafe.active:
             if temp_c >= FAILSAFE_EXTREME_TEMP_C:
-                self.failsafe.active = True
-                self.failsafe.trigger_temp_c = temp_c
-                self.failsafe.events_count += 1
-                self.failsafe.cool_since = None
-                self.failsafe.last_reason = (
-                    f"FAILSAFE IMEDIATO: temperatura atingiu {temp_c:.1f} °C (>= {FAILSAFE_EXTREME_TEMP_C:.0f} °C)."
+                return self._trigger_failsafe(
+                    temp_c, f"FAILSAFE IMEDIATO: temperatura atingiu {temp_c:.1f} °C (>= {FAILSAFE_EXTREME_TEMP_C:.0f} °C)."
                 )
-                return True, self.failsafe.last_reason
-
             if temp_c >= FAILSAFE_TEMP_C:
                 if self.failsafe.hot_since is None:
                     self.failsafe.hot_since = now
                 elif (now - self.failsafe.hot_since) >= FAILSAFE_SUSTAINED_SECONDS:
-                    self.failsafe.active = True
-                    self.failsafe.trigger_temp_c = temp_c
-                    self.failsafe.events_count += 1
-                    self.failsafe.cool_since = None
-                    self.failsafe.last_reason = (
-                        f"FAILSAFE TÉRMICO ATIVADO: {temp_c:.1f} °C sustentados por >= {FAILSAFE_SUSTAINED_SECONDS:.0f}s."
+                    extra = f" (throttling={throttle_reasons})" if throttle_reasons else ""
+                    return self._trigger_failsafe(
+                        temp_c, f"FAILSAFE TÉRMICO ATIVADO: {temp_c:.1f} °C por >= {FAILSAFE_SUSTAINED_SECONDS:.0f}s{extra}."
                     )
-                    return True, self.failsafe.last_reason
             else:
                 self.failsafe.hot_since = None
-        else:
-            if temp_c <= FAILSAFE_RELEASE_TEMP_C:
-                if self.failsafe.cool_since is None:
-                    self.failsafe.cool_since = now
-                elif (now - self.failsafe.cool_since) >= FAILSAFE_RELEASE_SECONDS:
-                    self.failsafe.active = False
-                    self.failsafe.hot_since = None
-                    self.failsafe.cool_since = None
-                    self.failsafe.last_reason = (
-                        f"Failsafe encerrado com segurança: temperatura estabilizou em {temp_c:.1f} °C."
-                    )
-                    return True, self.failsafe.last_reason
-            else:
+            return False, ""
+
+        if temp_c <= FAILSAFE_RELEASE_TEMP_C and throttle_reasons == 0:
+            if self.failsafe.cool_since is None:
+                self.failsafe.cool_since = now
+            elif (now - self.failsafe.cool_since) >= FAILSAFE_RELEASE_SECONDS:
+                self.failsafe.active = False
+                self.failsafe.hot_since = None
                 self.failsafe.cool_since = None
+                self.failsafe.last_reason = f"Failsafe encerrado: temperatura estabilizou em {temp_c:.1f} °C."
+                return True, self.failsafe.last_reason
+        else:
+            self.failsafe.cool_since = None
 
         return False, ""
 
@@ -193,14 +160,13 @@ class SafetyGuardrails:
     ) -> GuardrailDecision:
         payload = payload or {}
 
-        # 1. Bloqueios absolutos invioláveis
         if action_type in HARD_FORBIDDEN_ACTIONS:
-            reason = f"BLOQUEIO DE SEGURANÇA: ação '{action_type}' é permanentemente proibida."
+            reason = f"BLOQUEIO DE SEGURANÇA: ação '{action_type}' é proibida."
             self.storage.log_action("blocked", "guardrail", title, "blocked", reason, command_preview)
             return GuardrailDecision(allowed=False, blocked_reason=reason)
 
         if fan_target_pct is not None and fan_target_pct <= 0:
-            reason = "BLOQUEIO DE SEGURANÇA: proibido desligar completamente as ventoinhas (0%)."
+            reason = "BLOQUEIO DE SEGURANÇA: proibido zerar ventoinhas (0%)."
             self.storage.log_action("blocked", "guardrail", title, "blocked", reason, command_preview)
             return GuardrailDecision(allowed=False, blocked_reason=reason)
 
@@ -209,7 +175,6 @@ class SafetyGuardrails:
             self.storage.log_action("blocked", "guardrail", title, "blocked", reason, command_preview)
             return GuardrailDecision(allowed=False, blocked_reason=reason)
 
-        # 2. Aprovação humana obrigatória (Human-in-the-Loop)
         if action_type in HITL_REQUIRED_TYPES and not human_approved:
             approval_id = self.storage.enqueue_approval(
                 risk_level=risk_level or "high",
@@ -220,60 +185,51 @@ class SafetyGuardrails:
                 payload=payload,
             )
             self.storage.log_action(
-                "awaiting_approval",
-                action_type,
-                title,
-                "pending_human_approval",
-                description,
-                command_preview,
-                details={"approval_id": approval_id},
+                "awaiting_approval", action_type, title, "pending_human_approval",
+                description, command_preview, details={"approval_id": approval_id},
             )
             return GuardrailDecision(
                 allowed=False,
                 requires_approval=True,
                 approval_id=approval_id,
-                blocked_reason=f"Ação '{title}' requer sua aprovação explícita (ID #{approval_id}).",
+                blocked_reason=f"Ação '{title}' aguarda sua aprovação explícita (ID #{approval_id}).",
                 dry_run_preview=command_preview,
             )
 
-        # 3. Modo Simulação (Dry-Run)
         if self.dry_run and not human_approved:
-            self.storage.log_action(
-                "dry_run",
-                action_type,
-                title,
-                "simulated",
-                description,
-                command_preview,
-                details=payload,
-            )
+            self.storage.log_action("dry_run", action_type, title, "simulated", description, command_preview, details=payload)
             return GuardrailDecision(
                 allowed=False,
                 requires_approval=False,
-                blocked_reason="Modo Simulação (Dry-Run) ativo — nenhuma alteração foi gravada no sistema.",
+                blocked_reason="Modo Simulação (Dry-Run) ativo — nenhuma alteração aplicada.",
                 dry_run_preview=command_preview,
             )
 
         return GuardrailDecision(allowed=True, dry_run_preview=command_preview)
 
     def restore_factory_defaults(self, execute: bool | None = None) -> dict[str, Any]:
-        """Restaura todas as configurações salvas no snapshot original de fábrica."""
+        """Reaplica os valores salvos no primeiro snapshot do sistema."""
         orig = self.storage.get_original_factory_snapshot()
         if not orig:
             return {"ok": False, "error": "Nenhum snapshot de fábrica encontrado."}
 
         snap = orig["snapshot"]
         scheme = snap.get("active_scheme_guid", "SCHEME_BALANCED")
-        pmax = snap.get("procthrottlemax") or {"ac": 100, "dc": 100}
-        pmin = snap.get("procthrottlemin") or {"ac": 5, "dc": 5}
+        pmax = snap.get("procthrottlemax") or {}
+        pmin = snap.get("procthrottlemin") or {}
         boost = snap.get("perfboostmode") or {}
+
+        ac_max = 100 if pmax.get("ac") is None else pmax["ac"]
+        dc_max = 100 if pmax.get("dc") is None else pmax["dc"]
+        ac_min = 5 if pmin.get("ac") is None else pmin["ac"]
+        dc_min = 5 if pmin.get("dc") is None else pmin["dc"]
 
         commands: list[list[str]] = [
             ["powercfg", "/setactive", scheme],
-            ["powercfg", "/setacvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMAX, str(pmax.get("ac") or 100)],
-            ["powercfg", "/setdcvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMAX, str(pmax.get("dc") or 100)],
-            ["powercfg", "/setacvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMIN, str(pmin.get("ac") or 5)],
-            ["powercfg", "/setdcvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMIN, str(pmin.get("dc") or 5)],
+            ["powercfg", "/setacvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMAX, str(ac_max)],
+            ["powercfg", "/setdcvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMAX, str(dc_max)],
+            ["powercfg", "/setacvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMIN, str(ac_min)],
+            ["powercfg", "/setdcvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMIN, str(dc_min)],
         ]
         if boost.get("ac") is not None:
             commands.append(["powercfg", "/setacvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PERFBOOSTMODE, str(boost["ac"])])
@@ -283,53 +239,31 @@ class SafetyGuardrails:
 
         preview = "\n".join(" ".join(c) for c in commands)
         should_exec = (not self.dry_run) if execute is None else execute
-
         if not should_exec:
             self.storage.log_action(
-                "dry_run",
-                "factory_reset",
-                "Restaurar Padrão de Fábrica (Simulação)",
-                "simulated",
-                f"Restauraria snapshot original de {orig['ts']}",
-                preview,
+                "dry_run", "factory_reset", "Restaurar Padrão de Fábrica (Simulação)",
+                "simulated", f"Restauraria snapshot original de {orig['ts']}", preview,
             )
-            return {
-                "ok": True,
-                "simulated": True,
-                "snapshot_ts": orig["ts"],
-                "commands_preview": preview,
-            }
+            return {"ok": True, "simulated": True, "snapshot_ts": orig["ts"], "commands_preview": preview}
 
         results = []
         for cmd in commands:
-            try:
-                p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-                results.append({"cmd": " ".join(cmd), "ok": p.returncode == 0, "stderr": p.stderr.strip()})
-            except Exception as exc:
-                results.append({"cmd": " ".join(cmd), "ok": False, "stderr": str(exc)})
+            ok, _, err = run_command(cmd)
+            results.append({"cmd": " ".join(cmd), "ok": ok, "stderr": err})
 
-        # Restaura Lenovo SmartFan para Balanced (2) se Admin
         if is_admin():
             ps_fan = (
                 "$gz = Get-CimInstance -Namespace root\\WMI -ClassName LENOVO_GAMEZONE_DATA -ErrorAction SilentlyContinue | Select-Object -First 1; "
                 "if ($gz) { Invoke-CimMethod -InputObject $gz -MethodName SetFanCooling -Arguments @{Data=0} -ErrorAction SilentlyContinue | Out-Null; "
                 "Invoke-CimMethod -InputObject $gz -MethodName SetSmartFanMode -Arguments @{Data=2} -ErrorAction SilentlyContinue | Out-Null }"
             )
-            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_fan], capture_output=True, timeout=10)
+            run_powershell(ps_fan, timeout=10)
 
         all_ok = all(r["ok"] for r in results)
         self.storage.log_action(
-            "live",
-            "factory_reset",
-            "Restaurar Padrão de Fábrica",
+            "live", "factory_reset", "Restaurar Padrão de Fábrica",
             "applied" if all_ok else "partial",
             f"Restaurado a partir do snapshot original ({orig['ts']})",
-            preview,
-            details={"results": results},
+            preview, details={"results": results},
         )
-        return {
-            "ok": all_ok,
-            "simulated": False,
-            "snapshot_ts": orig["ts"],
-            "results": results,
-        }
+        return {"ok": all_ok, "simulated": False, "snapshot_ts": orig["ts"], "results": results}

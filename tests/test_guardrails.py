@@ -126,6 +126,23 @@ class TestSafetyGuardrails(unittest.TestCase):
         self.assertIn("SSD NVMe", alert_comps)
         self.assertIn("Sistema de Refrigeração / Pasta Térmica", alert_comps)
 
+    def test_dry_run_deduplicates_repeated_power_logs(self) -> None:
+        from agent.config import PROFILES
+        from agent.flow_control import FlowController
+
+        flow = FlowController(self.storage, self.guardrails)
+        flow.apply_power_profile(PROFILES["balanced"], on_ac=True)
+        flow.apply_power_profile(PROFILES["balanced"], on_ac=True)
+        flow.apply_power_profile(PROFILES["balanced"], on_ac=True)
+        actions = [a for a in self.storage.get_recent_actions(limit=20) if a["category"] == "power_profile_update"]
+        self.assertEqual(len(actions), 1)
+
+    def test_report_tag_sanitization_blocks_path_traversal(self) -> None:
+        from reporter_app.report_generator import _sanitize_tag
+
+        self.assertEqual(_sanitize_tag("../../evil/tag!"), "eviltag")
+        self.assertEqual(_sanitize_tag("///"), "auto")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

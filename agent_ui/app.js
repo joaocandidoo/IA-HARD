@@ -1,11 +1,20 @@
 let currentState = null;
 
+function esc(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function showToast(msg) {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.style.display = 'block';
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => { t.style.display = 'none'; }, 4200);
+  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 4200);
 }
 
 async function apiPost(url, body = {}) {
@@ -23,13 +32,10 @@ function drawChart(history) {
     svg.innerHTML = '<text x="16" y="88" fill="#64748b" font-size="13">Coletando série histórica...</text>';
     return;
   }
-  const W = 600;
-  const H = 170;
-  const pad = 12;
+  const W = 600, H = 170, pad = 12;
   const n = history.length;
   const x = (i) => pad + (i / (n - 1)) * (W - pad * 2);
   const yPct = (v) => H - pad - (Math.max(0, Math.min(100, v || 0)) / 100) * (H - pad * 2);
-
   const line = (key, color) => {
     const pts = history.map((s, i) => `${x(i).toFixed(1)},${yPct(s[key]).toFixed(1)}`).join(' ');
     return `<polyline fill="none" stroke="${color}" stroke-width="2.2" points="${pts}" />`;
@@ -113,49 +119,47 @@ function render(st) {
 
   const alerts = h.replacement_alerts || [];
   const ab = document.getElementById('alerts-box');
-  if (!alerts.length) {
-    ab.innerHTML =
-      '<div class="list-item"><strong style="color:#6ee7b7">Tudo saudável:</strong> nenhuma peça próxima do limite crítico.</div>';
-  } else {
-    ab.innerHTML = alerts.map((a) => `
-      <div class="list-item alert-${a.severity}">
+  ab.innerHTML = !alerts.length
+    ? '<div class="list-item"><strong style="color:#6ee7b7">Tudo saudável:</strong> nenhuma peça próxima do limite crítico.</div>'
+    : alerts.map((a) => `
+      <div class="list-item alert-${esc(a.severity)}">
         <div style="display:flex;justify-content:space-between;gap:8px;">
-          <strong>${a.component}</strong>
-          <span class="pill ${a.severity === 'alta' ? 'danger' : 'warn'}">${a.urgency}</span>
+          <strong>${esc(a.component)}</strong>
+          <span class="pill ${a.severity === 'alta' ? 'danger' : 'warn'}">${esc(a.urgency)}</span>
         </div>
-        <div style="margin-top:4px;">${a.headline}</div>
-        <div class="muted" style="margin-top:4px;">${a.detail}</div>
-        <div style="margin-top:5px;font-size:0.78rem;color:#7dd3fc;">Sugestão: ${a.suggested_part}</div>
+        <div style="margin-top:4px;">${esc(a.headline)}</div>
+        <div class="muted" style="margin-top:4px;">${esc(a.detail)}</div>
+        <div style="margin-top:5px;font-size:0.78rem;color:#7dd3fc;">Sugestão: ${esc(a.suggested_part)}</div>
       </div>
     `).join('');
-  }
 
   const uv = st.undervolt_advisory || {};
   document.getElementById('undervolt-box').innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;">
-      <strong>${uv.cpu || 'CPU'}</strong>
-      <span class="pill warn">${uv.status_badge || 'N/D'}</span>
+      <strong>${esc(uv.cpu || 'CPU')}</strong>
+      <span class="pill warn">${esc(uv.status_badge || 'N/D')}</span>
     </div>
-    <div class="muted" style="margin-top:5px;">${uv.explanation || ''}</div>
+    <div class="muted" style="margin-top:5px;">${esc(uv.explanation || '')}</div>
   `;
 
   const apps = st.approvals_pending || [];
   const apb = document.getElementById('approvals-box');
-  if (!apps.length) {
-    apb.innerHTML = '<div class="muted">Nenhuma ação crítica aguardando sua aprovação no momento.</div>';
-  } else {
-    apb.innerHTML = apps.map((a) => `
-      <div class="list-item alert-media">
-        <strong>#${a.id} — ${a.title}</strong>
-        <div class="muted" style="margin-top:3px;">${a.description}</div>
-        <div class="code-preview">${a.command_preview || ''}</div>
-        <div class="btn-group" style="margin-top:8px;">
-          <button class="ok-btn" onclick="resolveApproval(${a.id}, true)">Aprovar e Executar</button>
-          <button class="danger-btn" onclick="resolveApproval(${a.id}, false)">Rejeitar</button>
+  apb.innerHTML = !apps.length
+    ? '<div class="muted">Nenhuma ação crítica aguardando sua aprovação no momento.</div>'
+    : apps.map((a) => {
+      const aid = Number(a.id) || 0;
+      return `
+        <div class="list-item alert-media">
+          <strong>#${aid} — ${esc(a.title)}</strong>
+          <div class="muted" style="margin-top:3px;">${esc(a.description)}</div>
+          <div class="code-preview">${esc(a.command_preview || '')}</div>
+          <div class="btn-group" style="margin-top:8px;">
+            <button class="ok-btn" onclick="resolveApproval(${aid}, true)">Aprovar e Executar</button>
+            <button class="danger-btn" onclick="resolveApproval(${aid}, false)">Rejeitar</button>
+          </div>
         </div>
-      </div>
-    `).join('');
-  }
+      `;
+    }).join('');
 
   const b = st.benchmarks || {};
   const base = b.latest_baseline;
@@ -163,24 +167,24 @@ function render(st) {
   const d = b.deltas || {};
   document.getElementById('bench-box').innerHTML = `
     <div class="list-item">
-      <div><strong>Captura ativa:</strong> ${b.active_capture ? `${b.active_capture.toUpperCase()} (${b.active_samples} amostras)` : 'Nenhuma'}</div>
+      <div><strong>Captura ativa:</strong> ${b.active_capture ? `${esc(b.active_capture.toUpperCase())} (${Number(b.active_samples) || 0} amostras)` : 'Nenhuma'}</div>
       <div class="muted" style="margin-top:4px;">
-        <strong>Antes (Baseline):</strong> ${base ? `Temp média ${base.avg_temp_c ?? '--'} °C | RAM ${base.avg_ram_pct ?? '--'}% | Clock ${base.avg_cpu_freq_mhz ?? '--'} MHz` : 'Sem registro'}
+        <strong>Antes (Baseline):</strong> ${base ? `Temp média ${esc(base.avg_temp_c ?? '--')} °C | RAM ${esc(base.avg_ram_pct ?? '--')}% | Clock ${esc(base.avg_cpu_freq_mhz ?? '--')} MHz` : 'Sem registro'}
       </div>
       <div class="muted" style="margin-top:2px;">
-        <strong>Depois (Otimizado):</strong> ${opt ? `Temp média ${opt.avg_temp_c ?? '--'} °C | RAM ${opt.avg_ram_pct ?? '--'}% | Clock ${opt.avg_cpu_freq_mhz ?? '--'} MHz` : 'Execute uma captura otimizada para comparar'}
+        <strong>Depois (Otimizado):</strong> ${opt ? `Temp média ${esc(opt.avg_temp_c ?? '--')} °C | RAM ${esc(opt.avg_ram_pct ?? '--')}% | Clock ${esc(opt.avg_cpu_freq_mhz ?? '--')} MHz` : 'Execute uma captura otimizada para comparar'}
       </div>
-      ${d.avg_temp_delta_c != null ? `<div style="margin-top:5px;color:#6ee7b7;font-weight:600;">Delta Térmico: ${d.avg_temp_delta_c > 0 ? '+' : ''}${d.avg_temp_delta_c} °C | Delta RAM: ${d.avg_ram_delta_pct ?? '--'}%</div>` : ''}
+      ${d.avg_temp_delta_c != null ? `<div style="margin-top:5px;color:#6ee7b7;font-weight:600;">Delta Térmico: ${d.avg_temp_delta_c > 0 ? '+' : ''}${esc(d.avg_temp_delta_c)} °C | Delta RAM: ${esc(d.avg_ram_delta_pct ?? '--')}%</div>` : ''}
     </div>
   `;
 
   const procs = (t.top_processes || []).slice(0, 8);
   document.getElementById('proc-tbody').innerHTML = procs.map((p) => `
     <tr>
-      <td>${p.name}</td>
-      <td class="muted">${p.pid}</td>
-      <td style="color:${p.cpu_pct >= 15 ? '#fda4af' : '#f1f5f9'}">${p.cpu_pct}%</td>
-      <td style="color:${p.ram_mb >= 400 ? '#fcd34d' : '#cbd5e1'}">${p.ram_mb}</td>
+      <td>${esc(p.name)}</td>
+      <td class="muted">${Number(p.pid) || 0}</td>
+      <td style="color:${p.cpu_pct >= 15 ? '#fda4af' : '#f1f5f9'}">${esc(p.cpu_pct)}%</td>
+      <td style="color:${p.ram_mb >= 400 ? '#fcd34d' : '#cbd5e1'}">${esc(p.ram_mb)}</td>
     </tr>
   `).join('');
 
@@ -188,10 +192,10 @@ function render(st) {
   document.getElementById('actions-box').innerHTML = acts.map((a) => `
     <div class="list-item" style="padding:8px 10px;">
       <div style="display:flex;justify-content:space-between;">
-        <strong>${a.action_name}</strong>
-        <span class="pill ${a.execution_mode === 'dry_run' ? 'warn' : a.status === 'blocked' ? 'danger' : 'ok'}">${a.execution_mode} / ${a.status}</span>
+        <strong>${esc(a.action_name)}</strong>
+        <span class="pill ${a.execution_mode === 'dry_run' ? 'warn' : a.status === 'blocked' ? 'danger' : 'ok'}">${esc(a.execution_mode)} / ${esc(a.status)}</span>
       </div>
-      <div class="muted" style="margin-top:2px;">${a.reason || ''}</div>
+      <div class="muted" style="margin-top:2px;">${esc(a.reason || '')}</div>
     </div>
   `).join('');
 
@@ -205,10 +209,10 @@ function render(st) {
     document.getElementById('db-audit-box').innerHTML = aud.map((ev) => `
       <div class="list-item" style="margin:0;padding:8px 10px;">
         <div style="display:flex;justify-content:space-between;font-size:0.78rem;">
-          <strong>${ev.event_type}</strong>
-          <span class="muted">v${ev.key_version} • #${ev.record_hash_short}</span>
+          <strong>${esc(ev.event_type)}</strong>
+          <span class="muted">v${Number(ev.key_version) || 1} • #${esc(ev.record_hash_short)}</span>
         </div>
-        <div class="muted" style="font-size:0.74rem;margin-top:2px;">Ator: ${ev.actor} • ${(ev.ts || '').slice(0, 19).replace('T', ' ')} UTC</div>
+        <div class="muted" style="font-size:0.74rem;margin-top:2px;">Ator: ${esc(ev.actor)} • ${esc((ev.ts || '').slice(0, 19).replace('T', ' '))} UTC</div>
       </div>
     `).join('');
   }
@@ -229,9 +233,9 @@ async function setAutoMode(enabled) {
 async function toggleDryRun() {
   if (!currentState) return;
   const next = !currentState.dry_run;
-  if (!next && !confirm('Desativar Modo Simulação (Dry-Run) e permitir que o agente aplique otimizações seguras (mantendo Human-in-the-Loop para ações críticas)?')) return;
+  if (!next && !confirm('Desativar Modo Simulação (Dry-Run) e aplicar otimizações seguras?')) return;
   await apiPost('/api/dry_run', { enabled: next });
-  showToast(next ? 'Modo Simulação (Dry-Run) ATIVADO.' : 'Modo ATIVO habilitado (guardrails mantidos).');
+  showToast(next ? 'Modo Simulação (Dry-Run) ATIVADO.' : 'Modo ATIVO habilitado.');
   fetchState();
 }
 
@@ -239,10 +243,10 @@ async function factoryReset() {
   const sim = currentState?.dry_run;
   const msg = sim
     ? 'Executar SIMULAÇÃO da Restauração Padrão de Fábrica?'
-    : 'Restaurar TODAS as configurações de energia/ventoinha para o Padrão de Fábrica salvo?';
+    : 'Restaurar todas as configurações de energia/ventoinha para o Padrão de Fábrica salvo?';
   if (!confirm(msg)) return;
   const r = await apiPost('/api/factory_reset', { execute: !sim });
-  showToast(r.simulated ? 'Simulação de Factory Reset registrada nos logs.' : (r.ok ? 'Padrão de Fábrica restaurado!' : 'Restauração parcial (verifique privilégio Admin).'));
+  showToast(r.simulated ? 'Simulação registrada nos logs.' : (r.ok ? 'Padrão de Fábrica restaurado!' : 'Restauração parcial (verifique privilégio Admin).'));
   fetchState();
 }
 
@@ -260,13 +264,13 @@ async function resolveApproval(id, approve) {
 
 async function startBench(phase) {
   await apiPost('/api/benchmark/start', { phase });
-  showToast(`Captura '${phase}' iniciada! Aguarde 30–60s e clique em Finalizar Captura.`);
+  showToast(`Captura '${phase}' iniciada. Aguarde 30–60s e finalize.`);
   fetchState();
 }
 
 async function finishBench() {
   const r = await apiPost('/api/benchmark/finish', { notes: 'Captura via painel web' });
-  showToast(r.ok ? 'Sessão comparativa salva com sucesso!' : (r.error || 'Erro'));
+  showToast(r.ok ? 'Sessão comparativa salva.' : (r.error || 'Erro'));
   fetchState();
 }
 
@@ -276,45 +280,44 @@ async function forceRefresh() {
 }
 
 async function optimizeRamNow() {
-  showToast('Compactando memória ociosa com segurança...');
+  showToast('Compactando memória ociosa...');
   const r = await apiPost('/api/optimize_ram', {});
-  if (r.ok) {
-    showToast(`RAM otimizada: ${r.before.used_pct}% -> ${r.after.used_pct}% (+${r.freed_mb} MB livres em ${r.trimmed_processes} processos)`);
-  } else {
-    showToast(r.error || 'Erro ao otimizar RAM');
-  }
+  showToast(r.ok ? `RAM: ${r.before.used_pct}% -> ${r.after.used_pct}% (+${r.freed_mb} MB livres em ${r.trimmed_processes} processos)` : (r.error || 'Erro'));
   fetchState();
 }
 
 async function verifyDbIntegrity() {
   const r = await apiPost('/api/db/verify', {});
-  if (r.ok) {
-    showToast(`Integridade 100% VÁLIDA! Cadeia HMAC (${r.audit_chain_entries}) + AEAD (${r.aead_records_verified} registros) verificados.`);
-  } else {
-    showToast(`ALERTA DE INTEGRIDADE: ${(r.errors || []).join('; ')}`);
-  }
+  showToast(
+    r.ok
+      ? `Integridade VÁLIDA: HMAC (${r.audit_chain_entries}) + AEAD (${r.aead_records_verified} registros).`
+      : `ALERTA DE INTEGRIDADE: ${(r.errors || []).join('; ')}`
+  );
 }
 
 async function backupDb() {
   const r = await apiPost('/api/db/backup', {});
-  showToast(r.ok ? `Backup criptografado salvo: ${r.file} (${(r.size_bytes / 1024).toFixed(1)} KB)` : (r.error || 'Erro no backup'));
+  showToast(r.ok ? `Backup salvo: ${r.file} (${(r.size_bytes / 1024).toFixed(1)} KB)` : (r.error || 'Erro no backup'));
   fetchState();
 }
 
 async function rotateDbKey() {
-  if (!confirm('Rotacionar a chave DEK de criptografia do banco para a próxima versão (mantendo leitura dos dados antigos)?')) return;
+  if (!confirm('Rotacionar a chave DEK do banco para a próxima versão?')) return;
   const r = await apiPost('/api/db/rotate_key', {});
-  showToast(r.ok ? `Chave DEK rotacionada com sucesso para versão v${r.active_key_version}!` : (r.error || 'Erro'));
+  showToast(r.ok ? `Chave DEK rotacionada para v${r.active_key_version}.` : (r.error || 'Erro'));
   fetchState();
 }
 
 async function fetchState() {
   try {
     const res = await fetch('/api/state');
-    const st = await res.json();
-    render(st);
+    if (res.status === 401) {
+      window.location.href = '/login';
+      return;
+    }
+    render(await res.json());
   } catch (e) {
-    // Silencioso durante reconexão
+    // Reconexão automática no próximo tick
   }
 }
 
