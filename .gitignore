@@ -6,6 +6,7 @@ venv/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/auth.json
 data/battery_report.xml
 reports/*.html
 reports/*.md

@@ -1,7 +1,7 @@
 """
 Servidor dedicado do Programa Separado: Painel de Relatórios Constantes de Hardware.
-Roda de forma independente em http://127.0.0.1:8788 com agendador automático
-para gerar relatórios constantes em HTML, Markdown e JSON.
+Roda de forma independente em http://127.0.0.1:8788 com autenticação admin (compartilhada com o Agente IA)
+e agendador automático para gerar relatórios constantes em HTML, Markdown e JSON.
 """
 
 from __future__ import annotations
@@ -14,12 +14,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from agent.auth import AuthManager, render_login_html
 from agent.config import REPORTER_HOST, REPORTER_PORT, REPORTS_DIR
 from reporter_app.report_generator import HardwareReportGenerator
 
@@ -34,7 +35,6 @@ class ReporterService:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
-        # Gera relatório inicial imediato se ainda não houver nenhum
         if not self.generator.list_saved_reports(limit=1):
             self.generator.generate_and_save(tag="inicial")
 
@@ -63,43 +63,85 @@ class ReporterService:
             self._thread.join(timeout=3.0)
 
 
-def make_handler(service: ReporterService):
+def make_handler(service: ReporterService, auth: AuthManager):
     class ReporterHTTPHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_json(self, data: Any, status: int = 200) -> None:
+        def _send_json(self, data: Any, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
-        def _read_json(self) -> dict[str, Any]:
+        def _send_html(self, content: bytes, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(content)
+
+        def _redirect(self, location: str, extra_headers: dict[str, str] | None = None) -> None:
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", location)
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+
+        def _read_raw(self) -> bytes:
             length = int(self.headers.get("Content-Length", "0") or 0)
-            if length <= 0:
+            return self.rfile.read(length) if length > 0 else b""
+
+        def _read_json(self) -> dict[str, Any]:
+            raw = self._read_raw()
+            if not raw:
                 return {}
             try:
-                return json.loads(self.rfile.read(length).decode("utf-8"))
+                return json.loads(raw.decode("utf-8"))
             except Exception:
                 return {}
+
+        def _current_user(self) -> str | None:
+            return auth.validate_cookie_header(self.headers.get("Cookie"))
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
 
+            if path == "/login":
+                if self._current_user():
+                    self._redirect("/")
+                    return
+                self._send_html(render_login_html("Hardware Intelligence Studio", "Painel de Relatórios e Vida Útil de Peças"))
+                return
+
+            if path == "/logout":
+                auth.revoke_cookie_header(self.headers.get("Cookie"))
+                self._redirect("/login", {"Set-Cookie": auth.build_clear_cookie()})
+                return
+
+            user = self._current_user()
+            if not user:
+                if path.startswith("/api/"):
+                    self._send_json({"ok": False, "error": "Autenticação necessária."}, status=401)
+                else:
+                    self._redirect("/login")
+                return
+
             if path in {"/", "/index.html"}:
-                content = UI_INDEX.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(content)))
-                self.end_headers()
-                self.wfile.write(content)
+                self._send_html(UI_INDEX.read_bytes())
                 return
 
             if path == "/api/dashboard":
                 payload = service.generator.build_report_payload(refresh_if_empty=True)
+                payload["auth_user"] = user
                 payload["saved_reports"] = service.generator.list_saved_reports(limit=25)
                 payload["scheduler"] = {
                     "enabled": service.auto_schedule_enabled,
@@ -129,6 +171,46 @@ def make_handler(service: ReporterService):
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
+            client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+
+            if path == "/login":
+                raw = self._read_raw().decode("utf-8", errors="replace")
+                form = parse_qs(raw)
+                username = (form.get("username") or [""])[0]
+                password = (form.get("password") or [""])[0]
+                ok, token, msg = auth.authenticate(username, password, client_ip)
+                if ok and token:
+                    self._redirect("/", {"Set-Cookie": auth.build_set_cookie(token)})
+                else:
+                    self._send_html(
+                        render_login_html("Hardware Intelligence Studio", "Painel de Relatórios e Vida Útil de Peças", msg),
+                        status=401,
+                    )
+                return
+
+            if path == "/api/auth/login":
+                body = self._read_json()
+                ok, token, msg = auth.authenticate(
+                    str(body.get("username") or ""),
+                    str(body.get("password") or ""),
+                    client_ip,
+                )
+                if ok and token:
+                    self._send_json({"ok": True, "message": msg}, extra_headers={"Set-Cookie": auth.build_set_cookie(token)})
+                else:
+                    self._send_json({"ok": False, "error": msg}, status=401)
+                return
+
+            if path == "/api/auth/logout":
+                auth.revoke_cookie_header(self.headers.get("Cookie"))
+                self._send_json({"ok": True}, extra_headers={"Set-Cookie": auth.build_clear_cookie()})
+                return
+
+            user = self._current_user()
+            if not user:
+                self._send_json({"ok": False, "error": "Autenticação necessária."}, status=401)
+                return
+
             body = self._read_json()
 
             if path == "/api/generate":
@@ -158,9 +240,10 @@ def make_handler(service: ReporterService):
 
 def run_reporter(host: str = REPORTER_HOST, port: int = REPORTER_PORT, interval_minutes: int = 30) -> None:
     service = ReporterService(interval_minutes=interval_minutes)
+    auth = AuthManager()
     service.start_scheduler()
-    server = ThreadingHTTPServer((host, port), make_handler(service))
-    print(f"[Hardware Health Reporter] Painel Profissional em http://{host}:{port}")
+    server = ThreadingHTTPServer((host, port), make_handler(service, auth))
+    print(f"[Hardware Health Reporter] Painel Profissional em http://{host}:{port} | Auth ativa: {auth.is_configured()}")
     print(f"[Hardware Health Reporter] Relatórios automáticos a cada {interval_minutes} min em: {REPORTS_DIR}")
     try:
         server.serve_forever()
