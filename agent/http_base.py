@@ -21,7 +21,7 @@ STATIC_MIME_TYPES = {
     ".svg": "image/svg+xml",
     ".png": "image/png",
 }
-_LOCAL_ORIGINS = {"127.0.0.1", "localhost"}
+_LOCAL_ORIGINS = {"127.0.0.1", "localhost", "::1"}
 
 
 class SecureHTTPHandler(BaseHTTPRequestHandler):
@@ -38,7 +38,7 @@ class SecureHTTPHandler(BaseHTTPRequestHandler):
     def _send_security_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Referrer-Policy", "same-origin")
 
     def _send_bytes(
         self,
@@ -96,9 +96,14 @@ class SecureHTTPHandler(BaseHTTPRequestHandler):
 
     def _is_same_local_origin(self) -> bool:
         """Bloqueia POST vindo de sites externos (proteção contra CSRF)."""
-        origin = self.headers.get("Origin")
-        if not origin:
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site == "cross-site":
+            return False
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin or origin.lower() == "null":
             return True
+
         host = (urlparse(origin).hostname or "").lower()
         return host in _LOCAL_ORIGINS
 
