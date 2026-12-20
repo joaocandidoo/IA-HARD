@@ -1,0 +1,46 @@
+{
+  "folders": [
+    {
+      "name": "01 - Agente de IA e Banco Seguro (agent)",
+      "path": "agent"
+    },
+    {
+      "name": "02 - Interface Web do Agente (agent_ui)",
+      "path": "agent_ui"
+    },
+    {
+      "name": "03 - Programa de Relatorios (reporter_app)",
+      "path": "reporter_app"
+    },
+    {
+      "name": "04 - Inicializadores e Diagnostico (scripts)",
+      "path": "scripts"
+    },
+    {
+      "name": "05 - Testes de Seguranca (tests)",
+      "path": "tests"
+    },
+    {
+      "name": "06 - Documentacao (docs)",
+      "path": "docs"
+    },
+    {
+      "name": "07 - Cofre de Dados e Relatorios Gerados",
+      "path": "reports"
+    }
+  ],
+  "settings": {
+    "files.exclude": {
+      "**/__pycache__": true,
+      "**/*.pyc": true,
+      "**/*.pyo": true,
+      "**/*.db-wal": true,
+      "**/*.db-shm": true
+    },
+    "explorer.compactFolders": false,
+    "explorer.sortOrder": "type",
+    "workbench.tree.indent": 18,
+    "editor.formatOnSave": false,
+    "python.defaultInterpreterPath": "C:\\Users\\Joao Candido\\AppData\\Local\\Python\\pythoncore-3.15-64\\python.exe"
+  }
+}

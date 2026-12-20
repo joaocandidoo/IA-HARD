@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-cd /d "%~dp0"
+cd /d "%~dp0.."
 echo ============================================================
 echo   Hardware Intelligence Studio - Painel de Relatorios
 echo   URL: http://127.0.0.1:8788

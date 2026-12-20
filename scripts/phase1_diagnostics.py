@@ -316,7 +316,7 @@ def check_undervolt_and_lock_hints(hw: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_full_diagnostics(output_path: Path | None = None) -> dict[str, Any]:
-    base_dir = output_path.parent if output_path else Path(__file__).resolve().parent / "data"
+    base_dir = output_path.parent if output_path else Path(__file__).resolve().parent.parent / "data"
     hw = collect_system_hardware()
     battery = collect_battery_report(base_dir)
     sensors = probe_thermal_and_fan_sensors()
@@ -349,7 +349,7 @@ def run_full_diagnostics(output_path: Path | None = None) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    base_dir = Path(__file__).resolve().parent
+    base_dir = Path(__file__).resolve().parent.parent
     out_file = base_dir / "data" / "phase1_diagnostics.json"
     result = run_full_diagnostics(out_file)
     print(f"Diagnostico Fase 1 salvo em: {out_file}")
