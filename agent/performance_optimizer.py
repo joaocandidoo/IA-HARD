@@ -7,6 +7,7 @@ Módulo 4 — Otimização de Desempenho:
 
 from __future__ import annotations
 
+import subprocess
 import time
 from typing import Any
 
@@ -16,6 +17,7 @@ from .storage import AgentStorage
 from .win32_native import (
     ABOVE_NORMAL_PRIORITY_CLASS,
     NORMAL_PRIORITY_CLASS,
+    get_memory_info,
     set_process_affinity,
     set_process_priority,
     trim_process_working_set,
@@ -155,6 +157,64 @@ class PerformanceOptimizer:
             preview,
         )
         return {"ok": True, "simulated": False, "trimmed": trimmed}
+
+    def optimize_ram_now(self, fg_pid: int = 0) -> dict[str, Any]:
+        """
+        Ação sob demanda (1 clique do usuário): aplica EmptyWorkingSet seguro em todos os
+        processos de usuário elegíveis (sem fechar nenhum aplicativo) e mede ganho real.
+        """
+        before = get_memory_info()
+        ps = (
+            "Get-Process | Where-Object { $_.Id -gt 4 -and $_.WorkingSet64 -ge 25MB } | "
+            "Select-Object Id, ProcessName | ConvertTo-Json -Compress"
+        )
+        trimmed_count = 0
+        trimmed_apps: set[str] = set()
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            import json as _json
+
+            raw = proc.stdout.strip()
+            items = _json.loads(raw) if raw else []
+            if isinstance(items, dict):
+                items = [items]
+            for it in items:
+                pid = int(it.get("Id") or 0)
+                pname = f"{it.get('ProcessName', '')}.exe"
+                if pid <= 4 or pid == fg_pid or pname.lower() in PROTECTED_PROCESSES:
+                    continue
+                ok, _ = trim_process_working_set(pid)
+                if ok:
+                    trimmed_count += 1
+                    trimmed_apps.add(str(it.get("ProcessName") or ""))
+        except Exception:
+            pass
+
+        after = get_memory_info()
+        freed_mb = round(max(0.0, after["avail_mb"] - before["avail_mb"]), 1)
+        self.storage.log_action(
+            "live",
+            "ram_optimizer",
+            "Otimização Manual de RAM (EmptyWorkingSet)",
+            "applied",
+            f"RAM {before['used_pct']:.0f}% -> {after['used_pct']:.0f}% (+{freed_mb} MB livres em {trimmed_count} processos)",
+            f"EmptyWorkingSet seguro em {trimmed_count} processos",
+            before_value=f"{before['used_pct']:.1f}% ({before['avail_mb']:.0f} MB livres)",
+            after_value=f"{after['used_pct']:.1f}% ({after['avail_mb']:.0f} MB livres)",
+        )
+        return {
+            "ok": True,
+            "before": before,
+            "after": after,
+            "freed_mb": freed_mb,
+            "trimmed_processes": trimmed_count,
+            "apps": sorted(trimmed_apps),
+        }
 
     def analyze_io_bottlenecks(self, sample: dict[str, Any]) -> list[str]:
         """Detecta gargalos de RAM/paginação e disco NVMe em tempo real."""

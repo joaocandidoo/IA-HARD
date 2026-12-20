@@ -216,6 +216,12 @@ def make_handler(agent: ThermalAIAgent, auth: AuthManager):
                 self._send_json({"ok": True, "sample": sample})
                 return
 
+            if path == "/api/optimize_ram":
+                res = agent.perf.optimize_ram_now(fg_pid=int(agent.latest_sample.get("fg_pid") or 0))
+                agent.step(force_deep=True, force_health=True)
+                self._send_json(res)
+                return
+
             self.send_error(HTTPStatus.NOT_FOUND, "Endpoint POST nao encontrado")
 
     return AgentHTTPHandler

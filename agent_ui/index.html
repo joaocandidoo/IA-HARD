@@ -132,6 +132,7 @@
       <div id="ai-reasoning" style="margin-top:3px;font-weight:600;">Carregando telemetria...</div>
     </div>
     <div class="btn-group">
+      <button class="ok-btn" onclick="optimizeRamNow()">Otimizar RAM Agora</button>
       <button id="btn-dryrun" onclick="toggleDryRun()">Alternar Simulação / Ativo</button>
       <button class="danger-btn" onclick="factoryReset()">Restaurar Padrão de Fábrica</button>
     </div>
@@ -482,6 +483,16 @@ async function finishBench() {
 }
 async function forceRefresh() {
   await apiPost('/api/refresh', {});
+  fetchState();
+}
+async function optimizeRamNow() {
+  showToast('Compactando memória ociosa com segurança...');
+  const r = await apiPost('/api/optimize_ram', {});
+  if (r.ok) {
+    showToast(`RAM otimizada: ${r.before.used_pct}% -> ${r.after.used_pct}% (+${r.freed_mb} MB livres em ${r.trimmed_processes} processos)`);
+  } else {
+    showToast(r.error || 'Erro ao otimizar RAM');
+  }
   fetchState();
 }
 async function fetchState() {
