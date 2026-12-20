@@ -19,7 +19,12 @@ from agent.storage import AgentStorage
 class TestSafetyGuardrails(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.storage = AgentStorage(db_path=Path(self._tmp.name) / "test.db")
+        self.storage = AgentStorage(
+            db_path=Path(self._tmp.name) / "test_vault.db",
+            dpapi_path=Path(self._tmp.name) / "test_vault.dpapi",
+            admin_username="admin",
+            admin_password="test_password_123",
+        )
         self.guardrails = SafetyGuardrails(self.storage, dry_run=True)
 
     def tearDown(self) -> None:

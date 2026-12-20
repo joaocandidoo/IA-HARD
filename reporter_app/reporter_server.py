@@ -240,10 +240,10 @@ def make_handler(service: ReporterService, auth: AuthManager):
 
 def run_reporter(host: str = REPORTER_HOST, port: int = REPORTER_PORT, interval_minutes: int = 30) -> None:
     service = ReporterService(interval_minutes=interval_minutes)
-    auth = AuthManager()
+    auth = AuthManager(storage=service.generator.storage)
     service.start_scheduler()
     server = ThreadingHTTPServer((host, port), make_handler(service, auth))
-    print(f"[Hardware Health Reporter] Painel Profissional em http://{host}:{port} | Auth ativa: {auth.is_configured()}")
+    print(f"[Hardware Health Reporter] Painel Profissional em http://{host}:{port} | Cofre AES-256-GCM | Auth: {auth.is_configured()}")
     print(f"[Hardware Health Reporter] Relatórios automáticos a cada {interval_minutes} min em: {REPORTS_DIR}")
     try:
         server.serve_forever()

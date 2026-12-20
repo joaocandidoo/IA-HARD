@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import ssl
 import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +21,8 @@ if str(BASE_DIR) not in sys.path:
 
 from agent.ai_engine import ThermalAIAgent
 from agent.auth import AuthManager, render_login_html
-from agent.config import AGENT_HOST, AGENT_PORT
+from agent.config import AGENT_HOST, AGENT_PORT, TLS_DIR
+from agent.crypto_vault import ensure_local_tls_certificate
 
 UI_INDEX = BASE_DIR / "agent_ui" / "index.html"
 
@@ -30,12 +32,18 @@ def make_handler(agent: ThermalAIAgent, auth: AuthManager):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _send_security_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+
         def _send_json(self, data: Any, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             for k, v in (extra_headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -46,6 +54,7 @@ def make_handler(agent: ThermalAIAgent, auth: AuthManager):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(content)))
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             for k, v in (extra_headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -112,6 +121,10 @@ def make_handler(agent: ThermalAIAgent, auth: AuthManager):
 
             if path == "/api/health":
                 self._send_json({"ok": True, "auth_user": user, "health": agent.latest_health})
+                return
+
+            if path == "/api/db/status":
+                self._send_json({"ok": True, "db_security": agent.storage.get_security_status()})
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND, "Endpoint nao encontrado")
@@ -222,17 +235,42 @@ def make_handler(agent: ThermalAIAgent, auth: AuthManager):
                 self._send_json(res)
                 return
 
+            if path == "/api/db/verify":
+                self._send_json(agent.storage.verify_integrity())
+                return
+
+            if path == "/api/db/backup":
+                self._send_json(agent.storage.export_encrypted_backup(actor=user))
+                return
+
+            if path == "/api/db/rotate_key":
+                self._send_json(agent.storage.rotate_dek(actor=user))
+                return
+
             self.send_error(HTTPStatus.NOT_FOUND, "Endpoint POST nao encontrado")
 
     return AgentHTTPHandler
 
 
-def run_server(host: str = AGENT_HOST, port: int = AGENT_PORT, dry_run: bool = True, auto_mode: bool = True) -> None:
+def run_server(
+    host: str = AGENT_HOST,
+    port: int = AGENT_PORT,
+    dry_run: bool = True,
+    auto_mode: bool = True,
+    use_https: bool = False,
+) -> None:
     agent = ThermalAIAgent(dry_run=dry_run, auto_mode=auto_mode)
-    auth = AuthManager()
+    auth = AuthManager(storage=agent.storage)
     agent.start_background_loop()
     server = ThreadingHTTPServer((host, port), make_handler(agent, auth))
-    print(f"[ThermalAI Agent] Rodando em http://{host}:{port} | Auth ativa: {auth.is_configured()}")
+    scheme = "http"
+    if use_https:
+        cert_path, key_path = ensure_local_tls_certificate(TLS_DIR)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
+    print(f"[ThermalAI Agent] Rodando em {scheme}://{host}:{port} | Cofre AES-256-GCM ativo | Auth: {auth.is_configured()}")
     print(f"[ThermalAI Agent] Modo Simulação (Dry-Run): {'ATIVADO' if dry_run else 'DESATIVADO (Ativo)'} | Admin OS: {agent.latest_sample.get('is_admin')}")
     try:
         server.serve_forever()
@@ -248,5 +286,6 @@ if __name__ == "__main__":
     parser.add_argument("--host", default=AGENT_HOST)
     parser.add_argument("--port", type=int, default=AGENT_PORT)
     parser.add_argument("--live", action="store_true", help="Inicia fora do modo Dry-Run (padrão seguro é Dry-Run)")
+    parser.add_argument("--https", action="store_true", help="Ativa TLS/HTTPS local com certificado X.509")
     args = parser.parse_args()
-    run_server(host=args.host, port=args.port, dry_run=not args.live)
+    run_server(host=args.host, port=args.port, dry_run=not args.live, use_https=args.https)

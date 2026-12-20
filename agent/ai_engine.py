@@ -389,4 +389,5 @@ class ThermalAIAgent:
                 "benchmarks": self.benchmarks.get_comparison_summary(),
                 "factory_snapshot": self.storage.get_original_factory_snapshot(),
                 "hardware_summary": self.telemetry.get_hardware_profile().get("hardware", {}),
+                "db_security": self.storage.get_security_status(),
             }

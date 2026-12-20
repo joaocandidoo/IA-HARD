@@ -12,7 +12,11 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 REPORTS_DIR = BASE_DIR / "reports"
-DB_PATH = DATA_DIR / "thermal_agent.db"
+BACKUPS_DIR = DATA_DIR / "backups"
+TLS_DIR = DATA_DIR / "tls"
+DB_PATH = DATA_DIR / "secure_vault.db"
+LEGACY_DB_PATH = DATA_DIR / "thermal_agent.db"
+DPAPI_KEY_PATH = DATA_DIR / "vault.dpapi"
 DIAGNOSTICS_PATH = DATA_DIR / "phase1_diagnostics.json"
 
 AGENT_HOST = "127.0.0.1"
