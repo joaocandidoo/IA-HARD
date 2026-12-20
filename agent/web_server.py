@@ -1,0 +1,152 @@
+"""
+Servidor Web Leve do Agente de IA (Python stdlib http.server, sem dependências externas).
+Roda em http://127.0.0.1:8765 com API JSON REST e painel interativo em tempo real.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from agent.ai_engine import ThermalAIAgent
+from agent.config import AGENT_HOST, AGENT_PORT
+
+UI_INDEX = BASE_DIR / "agent_ui" / "index.html"
+
+
+def make_handler(agent: ThermalAIAgent):
+    class AgentHTTPHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return  # Silencioso para não poluir terminal nem gastar I/O
+
+        def _send_json(self, data: Any, status: int = 200) -> None:
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except Exception:
+                return {}
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            if path in {"/", "/index.html"}:
+                if not UI_INDEX.exists():
+                    self.send_error(HTTPStatus.NOT_FOUND, "UI nao encontrada")
+                    return
+                content = UI_INDEX.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
+
+            if path == "/api/state":
+                self._send_json(agent.get_full_state())
+                return
+
+            if path == "/api/health":
+                self._send_json({"ok": True, "health": agent.latest_health})
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND, "Endpoint nao encontrado")
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            body = self._read_json_body()
+
+            if path == "/api/profile":
+                profile_id = str(body.get("profile_id") or "")
+                manual = bool(body.get("manual", True))
+                self._send_json(agent.set_profile(profile_id, manual=manual))
+                return
+
+            if path == "/api/auto_mode":
+                enabled = bool(body.get("enabled", True))
+                self._send_json(agent.set_auto_mode(enabled))
+                return
+
+            if path == "/api/dry_run":
+                enabled = bool(body.get("enabled", True))
+                self._send_json(agent.set_dry_run(enabled))
+                return
+
+            if path == "/api/approval":
+                aid = int(body.get("id") or 0)
+                approve = bool(body.get("approve", False))
+                note = str(body.get("note") or "")
+                self._send_json(agent.approve_action(aid, approve, note))
+                return
+
+            if path == "/api/factory_reset":
+                execute = body.get("execute")
+                self._send_json(agent.guardrails.restore_factory_defaults(execute=execute))
+                return
+
+            if path == "/api/unlock_turbo_request":
+                self._send_json(agent.cooling.request_unlock_turbo_boost_ui())
+                return
+
+            if path == "/api/benchmark/start":
+                phase = str(body.get("phase") or "optimized")
+                self._send_json(agent.benchmarks.start_capture(phase, agent.active_profile_id))
+                return
+
+            if path == "/api/benchmark/finish":
+                notes = str(body.get("notes") or "")
+                self._send_json(agent.benchmarks.finish_capture(notes))
+                return
+
+            if path == "/api/refresh":
+                sample = agent.step(force_deep=True, force_health=True)
+                self._send_json({"ok": True, "sample": sample})
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND, "Endpoint POST nao encontrado")
+
+    return AgentHTTPHandler
+
+
+def run_server(host: str = AGENT_HOST, port: int = AGENT_PORT, dry_run: bool = True, auto_mode: bool = True) -> None:
+    agent = ThermalAIAgent(dry_run=dry_run, auto_mode=auto_mode)
+    agent.start_background_loop()
+    server = ThreadingHTTPServer((host, port), make_handler(agent))
+    print(f"[ThermalAI Agent] Rodando em http://{host}:{port}")
+    print(f"[ThermalAI Agent] Modo Simulação (Dry-Run): {'ATIVADO' if dry_run else 'DESATIVADO (Ativo)'} | Admin: {agent.latest_sample.get('is_admin')}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[ThermalAI Agent] Encerrando com segurança...")
+    finally:
+        agent.stop_background_loop()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Thermal & Performance AI Agent Web Server")
+    parser.add_argument("--host", default=AGENT_HOST)
+    parser.add_argument("--port", type=int, default=AGENT_PORT)
+    parser.add_argument("--live", action="store_true", help="Inicia fora do modo Dry-Run (padrão seguro é Dry-Run)")
+    args = parser.parse_args()
+    run_server(host=args.host, port=args.port, dry_run=not args.live)
