@@ -137,6 +137,15 @@ class VaultCipher:
             for ver, dek in self._deks.items()
         }
 
+    def iter_deks(self) -> list[tuple[int, bytes]]:
+        return list(self._deks.items())
+
+    def next_key_version(self) -> int:
+        return max(self._deks) + 1
+
+    def with_new_dek(self, version: int, dek: bytes) -> VaultCipher:
+        return VaultCipher({**self._deks, version: dek}, active_version=version)
+
     def encrypt_json(self, obj: Any, aad_context: str) -> tuple[bytes, bytes, int]:
         plaintext = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         nonce = os.urandom(NONCE_LEN)

@@ -17,7 +17,7 @@ from typing import Any, Iterator
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .config import BACKUPS_DIR, DB_PATH, DPAPI_KEY_PATH, LEGACY_DB_PATH
+from .config import BACKUPS_DIR, DB_PATH, DPAPI_KEY_PATH
 from .crypto_vault import (
     KEY_LEN,
     NONCE_LEN,
@@ -371,8 +371,9 @@ class AgentStorage:
         uname = username.strip()
         pw_salt, pw_hash = hash_password_scrypt(new_password)
 
+        deks = cipher.iter_deks()
         with self._lock, self._connect() as conn:
-            for ver, dek in cipher._deks.items():
+            for ver, dek in deks:
                 new_salt = os.urandom(32)
                 wrap_nonce, wrapped_dek = VaultCipher.wrap_dek(dek, derive_kek(uname, new_password, new_salt), uname, ver)
                 conn.execute(
@@ -388,7 +389,7 @@ class AgentStorage:
                 (pw_salt, pw_hash, utc_now_iso(), uname),
             )
         self._save_dpapi_credentials(uname, new_password)
-        self.record_audit(uname, "password_and_kek_rotated", {"keys_rewrapped": len(cipher._deks)})
+        self.record_audit(uname, "password_and_kek_rotated", {"keys_rewrapped": len(deks)})
 
     def rotate_dek(self, actor: str = "admin") -> dict[str, Any]:
         """Cria nova chave DEK (versão N+1) mantendo leitura das versões anteriores."""
@@ -398,7 +399,7 @@ class AgentStorage:
             return {"ok": False, "error": "Credenciais DPAPI indisponíveis para embrulhar nova DEK."}
 
         uname, password = creds
-        new_ver = max(cipher._deks) + 1
+        new_ver = cipher.next_key_version()
         new_dek = os.urandom(KEY_LEN)
         new_salt = os.urandom(32)
         wrap_nonce, wrapped_dek = VaultCipher.wrap_dek(new_dek, derive_kek(uname, password, new_salt), uname, new_ver)
@@ -414,10 +415,9 @@ class AgentStorage:
                 (new_ver, uname, new_salt, wrap_nonce, wrapped_dek, utc_now_iso()),
             )
 
-        deks = {**cipher._deks, new_ver: new_dek}
-        self._cipher = VaultCipher(deks, active_version=new_ver)
+        self._cipher = cipher.with_new_dek(new_ver, new_dek)
         self.record_audit(actor, "dek_rotated", {"new_key_version": new_ver})
-        return {"ok": True, "active_key_version": new_ver, "total_key_versions": len(deks)}
+        return {"ok": True, "active_key_version": new_ver, "total_key_versions": len(self._cipher.iter_deks())}
 
     def create_session(self, token_sha256: str, username: str, expires_at: float) -> None:
         now = time.time()
@@ -761,40 +761,3 @@ class AgentStorage:
             "table_counts": counts,
             "recent_audit": self.get_audit_logs(limit=8),
         }
-
-    def migrate_from_legacy(self, legacy_path: Path = LEGACY_DB_PATH) -> dict[str, Any]:
-        """Migra registros do antigo thermal_agent.db sem criptografia e apaga os arquivos legados."""
-        if not legacy_path.exists():
-            return {"migrated": False, "reason": "Sem banco legado."}
-
-        counts = {"telemetry": 0, "benchmarks": 0, "snapshots": 0}
-        try:
-            old = sqlite3.connect(str(legacy_path), timeout=5.0)
-            old.row_factory = sqlite3.Row
-            try:
-                for r in old.execute("SELECT * FROM telemetry_samples ORDER BY id ASC LIMIT 1000").fetchall():
-                    d = dict(r)
-                    d.pop("id", None)
-                    d["top_processes"] = json.loads(d.pop("top_processes_json", "[]") or "[]")
-                    self.insert_telemetry(d)
-                    counts["telemetry"] += 1
-                for r in old.execute("SELECT * FROM benchmark_sessions ORDER BY id ASC").fetchall():
-                    d = dict(r)
-                    d.pop("id", None)
-                    self.save_benchmark_session(d)
-                    counts["benchmarks"] += 1
-                snap = old.execute("SELECT snapshot_json FROM factory_snapshots WHERE is_original = 1 LIMIT 1").fetchone()
-                if snap:
-                    self.save_factory_snapshot(json.loads(snap["snapshot_json"]), is_original=True)
-                    counts["snapshots"] += 1
-            finally:
-                old.close()
-
-            for p in (legacy_path, Path(f"{legacy_path}-wal"), Path(f"{legacy_path}-shm")):
-                if p.exists():
-                    p.unlink(missing_ok=True)
-            self.record_audit(self._unlocked_user, "legacy_db_migrated", counts)
-            return {"migrated": True, "counts": counts}
-        except (sqlite3.Error, OSError, ValueError) as exc:
-            log.warning("Erro ao migrar banco legado: %s", exc)
-            return {"migrated": False, "error": str(exc)}

@@ -6,11 +6,11 @@ import logging
 import threading
 import time
 from collections import deque
-from datetime import datetime, timezone
 from typing import Any
 
 from .benchmark_logger import BenchmarkLogger
 from .config import (
+    FAILSAFE_TEMP_C,
     FAST_POLL_INTERVAL_SEC,
     HEALTH_EVAL_INTERVAL_SEC,
     POWERCFG_PERFBOOSTMODE,
@@ -24,7 +24,7 @@ from .flow_control import FlowController
 from .health_advisor import HardwareHealthAdvisor
 from .performance_optimizer import PerformanceOptimizer
 from .safety_guardrails import SafetyGuardrails
-from .storage import AgentStorage
+from .storage import AgentStorage, utc_now_iso
 from .telemetry import TelemetryCollector
 from .win32_native import is_admin, run_command
 
@@ -40,6 +40,22 @@ def _serialize_profile(p: ThermalProfile) -> dict[str, Any]:
         "max_proc_dc": p.max_proc_dc,
         "target_temp_c": p.target_temp_c,
     }
+
+
+def _format_machine_label(diagnostics: dict[str, Any]) -> str:
+    hw = diagnostics.get("hardware") or {}
+    comp = hw.get("computer") or {}
+    cpus = hw.get("cpu") or []
+    gpus = hw.get("gpus") or []
+    ram_total = comp.get("TotalPhysicalMemory")
+    ram_gb = f"{round(int(ram_total) / (1024**3))} GB RAM" if ram_total else ""
+    parts = [
+        f"{comp.get('Manufacturer', '')} {comp.get('SystemFamily', '')}".strip(),
+        cpus[0].get("Name", "") if isinstance(cpus, list) and cpus else "",
+        ram_gb,
+        gpus[0].get("Name", "") if isinstance(gpus, list) and gpus else "",
+    ]
+    return " • ".join(p for p in parts if p) or "Hardware Local"
 
 
 class ThermalAIAgent:
@@ -68,6 +84,7 @@ class ThermalAIAgent:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
+        self._machine_label = _format_machine_label(self.telemetry.get_hardware_profile())
 
         self.step(force_deep=True, force_health=True)
         self._ensure_initial_baseline()
@@ -221,7 +238,7 @@ class ThermalAIAgent:
 
             self.perf.optimize_foreground_app(
                 fg_pid, fg_proc, str(sample.get("fg_category") or "general"),
-                self.active_profile, failsafe=self.guardrails.failsafe.active,
+                failsafe=self.guardrails.failsafe.active,
             )
             self.perf.optimize_ram_pressure(float(sample.get("ram_used_pct") or 0.0), top_procs, fg_pid, self.active_profile)
             self.latest_io_findings = self.perf.analyze_io_bottlenecks(sample)
@@ -302,16 +319,17 @@ class ThermalAIAgent:
     def get_full_state(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "ts": datetime.now(timezone.utc).isoformat(),
+                "ts": utc_now_iso(),
                 "is_admin": is_admin(),
                 "dry_run": self.guardrails.dry_run,
                 "auto_mode": self.auto_mode,
+                "machine_label": self._machine_label,
                 "active_profile": _serialize_profile(self.active_profile),
                 "available_profiles": [_serialize_profile(p) for p in PROFILES.values()],
                 "ai_reasoning": self.last_ai_reasoning,
                 "failsafe": {
                     "active": self.guardrails.failsafe.active,
-                    "threshold_c": 85.0,
+                    "threshold_c": FAILSAFE_TEMP_C,
                     "events_count": self.guardrails.failsafe.events_count,
                     "last_reason": self.guardrails.failsafe.last_reason,
                 },
@@ -325,6 +343,5 @@ class ThermalAIAgent:
                 "recent_actions": self.storage.get_recent_actions(limit=25),
                 "benchmarks": self.benchmarks.get_comparison_summary(),
                 "factory_snapshot": self.storage.get_original_factory_snapshot(),
-                "hardware_summary": self.telemetry.get_hardware_profile().get("hardware", {}),
                 "db_security": self.storage.get_security_status(),
             }

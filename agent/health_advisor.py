@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any
+
+from .storage import utc_now_iso
 
 _WEIGHTS = {"ram": 0.22, "battery": 0.20, "ssd": 0.22, "cooling": 0.20, "cpu": 0.08, "gpu": 0.08}
 
@@ -52,7 +53,7 @@ class HardwareHealthAdvisor:
             else "Todas as peças estão dentro dos limites ideais."
         )
         return {
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "ts": utc_now_iso(),
             "overall_score": overall_score,
             "overall_status": overall_status,
             "components": components,
@@ -276,12 +277,13 @@ class HardwareHealthAdvisor:
                 rec = "Temperatura acima do esperado. Verifique saídas de ar e considere limpeza preventiva."
 
         if status in {"atencao", "critico"}:
+            temp_txt = f"{max_temp:.1f} °C" if max_temp is not None else "N/D"
             alerts.append(
                 {
                     "component": "Sistema de Refrigeração / Pasta Térmica",
                     "severity": "alta" if status == "critico" else "media",
                     "urgency": "Manutenção preventiva necessária" if status == "critico" else "Inspecionar fluxo de ar",
-                    "headline": f"Pico térmico de {max_temp:.1f} °C ({throttle_count} eventos de throttling)",
+                    "headline": f"Pico térmico de {temp_txt} ({throttle_count} eventos de throttling)",
                     "detail": rec,
                     "suggested_part": "Pasta térmica de alta condutividade (PTM7950 / Noctua NT-H2) + limpeza do cooler",
                 }

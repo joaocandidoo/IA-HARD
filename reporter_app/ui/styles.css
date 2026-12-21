@@ -548,3 +548,76 @@ select {
   z-index: 99;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
 }
+
+.score-header {
+  width: 100%;
+  text-align: left;
+}
+
+.gauge-arc {
+  transition: stroke-dashoffset 0.7s ease;
+}
+
+.section-head {
+  margin-bottom: 12px;
+}
+
+.panel-title-lg {
+  font-size: 1.05rem;
+}
+
+.dot-crimson { background: var(--crimson); }
+.dot-cyan { background: var(--cyan); }
+.dot-amber { background: var(--amber); }
+.dot-indigo { background: var(--indigo); }
+
+.sched-label {
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.btn-compact {
+  padding: 6px 11px;
+  font-size: 0.78rem;
+}
+
+.alert-item.ok::before {
+  background: var(--emerald);
+}
+
+.alert-comp.ok {
+  color: #6ee7b7;
+}
+
+.mt-xs {
+  margin-top: 4px;
+}
+
+.compare-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.compare-head strong {
+  font-size: 0.88rem;
+}
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  font-size: 0.82rem;
+  color: var(--ink-2);
+}
+
+.compare-amber { color: var(--amber); }
+.compare-ok { color: var(--emerald); }
+
+.compare-delta {
+  margin-top: 8px;
+  font-size: 0.82rem;
+  color: #6ee7b7;
+  font-weight: 600;
+}

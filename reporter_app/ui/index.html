@@ -25,7 +25,7 @@
 
   <div class="bento-hero">
     <div class="panel score-card">
-      <div style="width:100%;text-align:left;">
+      <div class="score-header">
         <div class="panel-title">Índice Global de Saúde</div>
         <div class="panel-sub" id="last-update">Atualizado agora</div>
       </div>
@@ -38,9 +38,8 @@
             </linearGradient>
           </defs>
           <circle cx="80" cy="80" r="64" fill="none" stroke="rgba(148,163,184,0.13)" stroke-width="13"/>
-          <circle id="gauge-arc" cx="80" cy="80" r="64" fill="none" stroke="url(#gaugeGrad)" stroke-width="13"
-            stroke-linecap="round" stroke-dasharray="402.1" stroke-dashoffset="402.1" transform="rotate(-90 80 80)"
-            style="transition: stroke-dashoffset 0.7s ease;"/>
+          <circle id="gauge-arc" class="gauge-arc" cx="80" cy="80" r="64" fill="none" stroke="url(#gaugeGrad)" stroke-width="13"
+            stroke-linecap="round" stroke-dasharray="402.1" stroke-dashoffset="402.1" transform="rotate(-90 80 80)"/>
         </svg>
         <div class="gauge-center">
           <div class="gauge-num" id="score-num">--</div>
@@ -85,9 +84,9 @@
     </div>
   </div>
 
-  <div class="panel-head" style="margin-bottom:12px;">
+  <div class="panel-head section-head">
     <div>
-      <div class="panel-title" style="font-size:1.05rem;">Diagnóstico Individual de Cada Peça do Notebook</div>
+      <div class="panel-title panel-title-lg">Diagnóstico Individual de Cada Peça do Notebook</div>
       <div class="panel-sub">Pontuação de integridade, desgaste real e recomendação de manutenção preventiva</div>
     </div>
   </div>
@@ -105,10 +104,10 @@
         <svg id="history-svg" viewBox="0 0 700 210" preserveAspectRatio="none"></svg>
       </div>
       <div class="legend">
-        <span><i class="dot" style="background:var(--crimson)"></i>Temperatura (°C)</span>
-        <span><i class="dot" style="background:var(--cyan)"></i>CPU (%)</span>
-        <span><i class="dot" style="background:var(--amber)"></i>RAM (%)</span>
-        <span><i class="dot" style="background:var(--indigo)"></i>Disco (%)</span>
+        <span><i class="dot dot-crimson"></i>Temperatura (°C)</span>
+        <span><i class="dot dot-cyan"></i>CPU (%)</span>
+        <span><i class="dot dot-amber"></i>RAM (%)</span>
+        <span><i class="dot dot-indigo"></i>Disco (%)</span>
       </div>
       <div id="compare-box" class="compare-box"></div>
     </div>
@@ -121,7 +120,7 @@
         </div>
       </div>
       <div class="sched-row">
-        <label style="font-size:0.82rem;font-weight:600;">Frequência automática:</label>
+        <label class="sched-label">Frequência automática:</label>
         <select id="sched-interval" onchange="updateScheduler()">
           <option value="5">A cada 5 min</option>
           <option value="15">A cada 15 min</option>
@@ -129,7 +128,7 @@
           <option value="60">A cada 1 hora</option>
           <option value="360">A cada 6 horas</option>
         </select>
-        <button id="sched-toggle" class="btn" style="padding:6px 11px;font-size:0.78rem;" onclick="toggleScheduler()">Ativo</button>
+        <button id="sched-toggle" class="btn btn-compact" onclick="toggleScheduler()">Ativo</button>
       </div>
       <div id="reports-list" class="rep-list"></div>
     </div>

@@ -164,10 +164,4 @@ class CoolingStrategies:
             "auto_apply_allowed": False,
             "status_badge": "BLOQUEADO POR FIRMWARE/VBS" if not supported else "REQUER VALIDAÇÃO MANUAL",
             "explanation": explanation,
-            "effective_alternatives_active": [
-                "Desativar Turbo Boost em tarefas leves (PERFBOOSTMODE = 0).",
-                "Limitar PROCTHROTTLEMAX (80–90%) fora de carga pesada.",
-                "Confinar processos de fundo aos E-Cores (0x0F00).",
-                "Usar Lenovo SmartFan via WMI quando executado como Administrador.",
-            ],
         }

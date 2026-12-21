@@ -24,12 +24,6 @@ class AuthManager:
         self._lock = threading.RLock()
         self._failed_attempts: dict[str, list[float]] = {}
 
-    def is_configured(self) -> bool:
-        return self.storage.has_any_user()
-
-    def set_user(self, username: str, password: str, role: str = "admin") -> None:
-        self.storage.update_admin_password(username, password)
-
     def _is_rate_limited(self, client_ip: str) -> bool:
         now = time.time()
         recent = [t for t in self._failed_attempts.get(client_ip, []) if (now - t) < 120]
@@ -67,7 +61,7 @@ class AuthManager:
         return morsel.value.strip() if (morsel and morsel.value) else None
 
     def validate_cookie_header(self, cookie_header: str | None) -> str | None:
-        if not self.is_configured():
+        if not self.storage.has_any_user():
             return "anonymous"
         token = self._extract_session_token(cookie_header)
         if not token:

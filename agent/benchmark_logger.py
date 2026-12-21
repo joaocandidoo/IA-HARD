@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any
 
-from .storage import AgentStorage
+from .storage import AgentStorage, utc_now_iso
 
 
 class BenchmarkLogger:
@@ -18,7 +17,7 @@ class BenchmarkLogger:
 
     def start_capture(self, phase: str, profile_id: str) -> dict[str, Any]:
         self._active_phase = phase
-        self._phase_start = datetime.now(timezone.utc).isoformat()
+        self._phase_start = utc_now_iso()
         self._phase_profile = profile_id
         self._buffer = []
         return {"ok": True, "phase": phase, "profile_id": profile_id, "ts_start": self._phase_start}
@@ -37,7 +36,7 @@ class BenchmarkLogger:
         temps, cpus, freqs, rams = _vals("temp_c"), _vals("cpu_pct"), _vals("cpu_freq_mhz"), _vals("ram_used_pct")
         session = {
             "ts_start": self._phase_start,
-            "ts_end": datetime.now(timezone.utc).isoformat(),
+            "ts_end": utc_now_iso(),
             "phase": self._active_phase,
             "profile_id": self._phase_profile,
             "sample_count": len(self._buffer),

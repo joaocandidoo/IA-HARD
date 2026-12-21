@@ -9,15 +9,17 @@ from .config import (
     LENOVO_FAN_BALANCED,
     LENOVO_FAN_PERFORMANCE,
     LENOVO_FAN_QUIET,
-    POWERCFG_PERFBOOSTMODE,
-    POWERCFG_PROCTHROTTLEMAX,
-    POWERCFG_PROCTHROTTLEMIN,
-    POWERCFG_SUB_PROCESSOR,
     ThermalProfile,
 )
 from .safety_guardrails import SafetyGuardrails
 from .storage import AgentStorage
-from .win32_native import is_admin, run_command, run_powershell
+from .win32_native import (
+    build_lenovo_fan_script,
+    build_powercfg_commands,
+    is_admin,
+    run_command,
+    run_powershell,
+)
 
 _FAN_MODE_LABELS = {
     LENOVO_FAN_QUIET: "Quiet (Silencioso)",
@@ -67,15 +69,15 @@ class FlowController:
             if self.guardrails.dry_run and not failsafe and target_state == self._last_simulated_state:
                 return {"ok": True, "unchanged": True, "simulated": True, "target": target_state}
 
-        commands = [
-            ["powercfg", "/setacvalueindex", "SCHEME_CURRENT", POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMAX, str(max_ac)],
-            ["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMAX, str(max_dc)],
-            ["powercfg", "/setacvalueindex", "SCHEME_CURRENT", POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMIN, str(min_ac)],
-            ["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMIN, str(min_dc)],
-            ["powercfg", "/setacvalueindex", "SCHEME_CURRENT", POWERCFG_SUB_PROCESSOR, POWERCFG_PERFBOOSTMODE, str(boost_ac)],
-            ["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", POWERCFG_SUB_PROCESSOR, POWERCFG_PERFBOOSTMODE, str(boost_dc)],
-            ["powercfg", "/setactive", "SCHEME_CURRENT"],
-        ]
+        commands = build_powercfg_commands(
+            scheme="SCHEME_CURRENT",
+            max_ac=max_ac,
+            max_dc=max_dc,
+            min_ac=min_ac,
+            min_dc=min_dc,
+            boost_ac=boost_ac,
+            boost_dc=boost_dc,
+        )
         preview = "\n".join(" ".join(c) for c in commands)
 
         decision = self.guardrails.validate_action(
@@ -134,11 +136,7 @@ class FlowController:
         if not failsafe and target_key == self._last_fan_target:
             return {"ok": True, "unchanged": True, "target_mode": target_mode}
 
-        ps_cmd = (
-            "$gz = Get-CimInstance -Namespace root\\WMI -ClassName LENOVO_GAMEZONE_DATA -ErrorAction Stop | Select-Object -First 1; "
-            f"Invoke-CimMethod -InputObject $gz -MethodName SetSmartFanMode -Arguments @{{Data={target_mode}}} | Out-Null; "
-            f"Invoke-CimMethod -InputObject $gz -MethodName SetFanCooling -Arguments @{{Data={cooling_boost}}} | Out-Null"
-        )
+        ps_cmd = build_lenovo_fan_script(target_mode, cooling_boost)
         label = _FAN_MODE_LABELS.get(target_mode, str(target_mode))
 
         decision = self.guardrails.validate_action(
@@ -173,17 +171,3 @@ class FlowController:
             self._last_fan_target = target_key
         self.storage.log_action("live", "fan_control", f"Lenovo SmartFan -> {label}", "applied" if ok else "failed", msg, ps_cmd)
         return {"ok": ok, "simulated": False, "target_mode": target_mode, "cooling_boost": cooling_boost, "msg": msg}
-
-    def propose_tdp_limit_change(self, pl1_watts: int, pl2_watts: int, reason: str) -> dict[str, Any]:
-        """Enfileira proposta de TDP (PL1/PL2) na fila de aprovação humana."""
-        preview = f"# Limite TDP sugerido: PL1={pl1_watts}W / PL2={pl2_watts}W"
-        dec = self.guardrails.validate_action(
-            action_type="tdp_limit",
-            title=f"Ajustar Limite de TDP (PL1={pl1_watts}W / PL2={pl2_watts}W)",
-            description=reason,
-            command_preview=preview,
-            payload={"pl1_w": pl1_watts, "pl2_w": pl2_watts},
-            risk_level="high",
-            human_approved=False,
-        )
-        return {"queued": dec.requires_approval, "approval_id": dec.approval_id, "message": dec.blocked_reason}

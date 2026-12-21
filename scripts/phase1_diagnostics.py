@@ -1,95 +1,41 @@
-"""
-Fase 1 — Módulo de Diagnóstico Automático de Hardware, Sensores e Interfaces de Controle.
-Execução 100% somente leitura (read-only): não altera nenhuma configuração do sistema.
-"""
+"""Diagnóstico somente leitura de hardware, sensores e interfaces de controle (Fase 1)."""
 
 from __future__ import annotations
 
-import ctypes
 import json
-import os
 import platform
 import shutil
-import subprocess
 import sys
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+BASE_DIR = Path(__file__).resolve().parent.parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
-def is_admin() -> bool:
-    if os.name == "nt":
+from agent.config import (
+    DATA_DIR,
+    DIAGNOSTICS_PATH,
+    POWERCFG_PERFBOOSTMODE,
+    POWERCFG_PROCTHROTTLEMAX,
+    POWERCFG_PROCTHROTTLEMIN,
+)
+from agent.storage import utc_now_iso
+from agent.telemetry import parse_battery_xml
+from agent.win32_native import is_admin, run_command, run_powershell
+
+
+def _run_ps_json(script: str, timeout: int = 20) -> dict[str, Any]:
+    """Executa PowerShell somente leitura e tenta converter stdout para JSON."""
+    ok, stdout, stderr = run_powershell(script, timeout=timeout)
+    parsed: Any = None
+    if stdout:
         try:
-            return bool(ctypes.windll.shell32.IsUserAnAdmin())
-        except Exception:
-            return False
-    return os.geteuid() == 0 if hasattr(os, "geteuid") else False
-
-
-def run_ps(script: str, timeout: int = 20) -> dict[str, Any]:
-    """Executa comando PowerShell somente leitura e faz parse JSON quando possível."""
-    cmd = [
-        "powershell",
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {script}",
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-        stdout = proc.stdout.strip()
-        stderr = proc.stderr.strip()
-        parsed = None
-        if stdout:
-            try:
-                parsed = json.loads(stdout)
-            except json.JSONDecodeError:
-                parsed = stdout
-        return {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "data": parsed,
-            "raw": stdout,
-            "error": stderr if stderr else None,
-        }
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "returncode": -1, "data": None, "raw": "", "error": "timeout"}
-    except Exception as exc:
-        return {"ok": False, "returncode": -1, "data": None, "raw": "", "error": str(exc)}
-
-
-def run_cmd(args: list[str], timeout: int = 15) -> dict[str, Any]:
-    try:
-        proc = subprocess.run(
-            args,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-        return {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "stdout": proc.stdout.strip(),
-            "stderr": proc.stderr.strip(),
-        }
-    except FileNotFoundError:
-        return {"ok": False, "returncode": 127, "stdout": "", "stderr": "not_found"}
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "returncode": -1, "stdout": "", "stderr": "timeout"}
-    except Exception as exc:
-        return {"ok": False, "returncode": -1, "stdout": "", "stderr": str(exc)}
+            parsed = json.loads(stdout)
+        except json.JSONDecodeError:
+            parsed = stdout
+    return {"ok": ok, "data": parsed, "raw": stdout, "error": stderr or None}
 
 
 def collect_system_hardware() -> dict[str, Any]:
@@ -117,41 +63,20 @@ def collect_system_hardware() -> dict[str, Any]:
         batteries = $batteries
     } | ConvertTo-Json -Depth 5 -Compress
     """
-    res = run_ps(ps, timeout=20)
+    res = _run_ps_json(ps, timeout=20)
     return res["data"] if isinstance(res["data"], dict) else {"error": res.get("error"), "raw": res.get("raw")}
 
 
 def collect_battery_report(data_dir: Path) -> dict[str, Any]:
     xml_path = data_dir / "battery_report.xml"
     data_dir.mkdir(parents=True, exist_ok=True)
-    res = run_cmd(["powercfg", "/batteryreport", "/xml", "/output", str(xml_path)], timeout=15)
+    _, _, err = run_command(["powercfg", "/batteryreport", "/xml", "/output", str(xml_path)], timeout=15)
     if not xml_path.exists():
-        return {"available": False, "error": res.get("stderr") or "battery_report_failed"}
+        return {"available": False, "error": err or "battery_report_failed"}
 
     try:
-        root = ET.parse(xml_path).getroot()
-        ns = {"b": "http://schemas.microsoft.com/battery/2012"}
-        batteries = []
-        for el in root.findall(".//b:Batteries/b:Battery", ns):
-            design = int(el.findtext("b:DesignCapacity", default="0", namespaces=ns) or 0)
-            full = int(el.findtext("b:FullChargeCapacity", default="0", namespaces=ns) or 0)
-            cycles = int(el.findtext("b:CycleCount", default="0", namespaces=ns) or 0)
-            health_pct = round((full / design) * 100.0, 2) if design > 0 else None
-            wear_pct = round(100.0 - health_pct, 2) if health_pct is not None else None
-            batteries.append(
-                {
-                    "id": el.findtext("b:Id", default="", namespaces=ns).strip(),
-                    "manufacturer": el.findtext("b:Manufacturer", default="", namespaces=ns).strip(),
-                    "chemistry": el.findtext("b:Chemistry", default="", namespaces=ns).strip(),
-                    "design_capacity_mwh": design,
-                    "full_charge_capacity_mwh": full,
-                    "cycle_count": cycles,
-                    "health_percent": health_pct,
-                    "wear_percent": wear_pct,
-                }
-            )
-        return {"available": True, "batteries": batteries}
-    except Exception as exc:
+        return {"available": True, "batteries": parse_battery_xml(xml_path)}
+    except (OSError, ET.ParseError, ValueError) as exc:
         return {"available": False, "error": str(exc)}
 
 
@@ -227,7 +152,7 @@ def probe_thermal_and_fan_sensors() -> dict[str, Any]:
 
     $report | ConvertTo-Json -Depth 6 -Compress
     """
-    res = run_ps(ps, timeout=20)
+    res = _run_ps_json(ps, timeout=20)
     sensors = res["data"] if isinstance(res["data"], dict) else {"error": res.get("error")}
 
     nvidia_path = shutil.which("nvidia-smi")
@@ -238,25 +163,26 @@ def probe_thermal_and_fan_sensors() -> dict[str, Any]:
 
 
 def probe_power_and_controls() -> dict[str, Any]:
-    controls: dict[str, Any] = {}
-    controls["power_plans_raw"] = run_cmd(["powercfg", "/list"])["stdout"]
-    controls["active_scheme"] = run_cmd(["powercfg", "/getactivescheme"])["stdout"]
-
-    proc_q = run_cmd(["powercfg", "/query", "SCHEME_CURRENT", "SUB_PROCESSOR"])
-    stdout_low = proc_q["stdout"].lower()
-    controls["processor_subgroup_accessible"] = proc_q["ok"]
-    controls["processor_knobs_visible"] = {
-        "max_processor_state": "bc5038f7-23e0-4960-96da-33abaf5935ec" in stdout_low,
-        "min_processor_state": "893dee8e-2bef-41e0-89c6-b55d0929964c" in stdout_low,
-        "system_cooling_policy": "94d3a615-a299-4a57-a6a4-6f8113be2477" in stdout_low,
-        "perf_boost_mode_turbo": "be337238-0d82-4146-a960-4f3749d470c7" in stdout_low,
-        "max_processor_frequency": "75b0ae3f-bce0-45a7-8c89-c9611c25e100" in stdout_low,
+    _, plans_out, _ = run_command(["powercfg", "/list"], timeout=15)
+    _, active_out, _ = run_command(["powercfg", "/getactivescheme"], timeout=15)
+    proc_ok, proc_out, _ = run_command(["powercfg", "/query", "SCHEME_CURRENT", "SUB_PROCESSOR"], timeout=15)
+    _, sleep_out, _ = run_command(["powercfg", "/a"], timeout=15)
+    stdout_low = proc_out.lower()
+    return {
+        "power_plans_raw": plans_out,
+        "active_scheme": active_out,
+        "processor_subgroup_accessible": proc_ok,
+        "processor_knobs_visible": {
+            "max_processor_state": POWERCFG_PROCTHROTTLEMAX in stdout_low,
+            "min_processor_state": POWERCFG_PROCTHROTTLEMIN in stdout_low,
+            "system_cooling_policy": "94d3a615-a299-4a57-a6a4-6f8113be2477" in stdout_low,
+            "perf_boost_mode_turbo": POWERCFG_PERFBOOSTMODE in stdout_low,
+            "max_processor_frequency": "75b0ae3f-bce0-45a7-8c89-c9611c25e100" in stdout_low,
+        },
+        "modern_standby_s0ix": "s0" in sleep_out.lower(),
+        "python_executable": sys.executable,
+        "python_version": platform.python_version(),
     }
-    sleep_out = run_cmd(["powercfg", "/a"])["stdout"]
-    controls["modern_standby_s0ix"] = "s0" in sleep_out.lower()
-    controls["python_executable"] = sys.executable
-    controls["python_version"] = platform.python_version()
-    return controls
 
 
 def check_undervolt_and_lock_hints(hw: dict[str, Any]) -> dict[str, Any]:
@@ -271,7 +197,7 @@ def check_undervolt_and_lock_hints(hw: dict[str, Any]) -> dict[str, Any]:
     } catch {}
     [PSCustomObject]@{ device_guard = $dg; hvci_enabled = $hvci } | ConvertTo-Json -Depth 4 -Compress
     """
-    res = run_ps(ps, timeout=10)
+    res = _run_ps_json(ps, timeout=10)
     sec = res["data"] if isinstance(res["data"], dict) else {}
 
     cpu_name = ""
@@ -316,7 +242,7 @@ def check_undervolt_and_lock_hints(hw: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_full_diagnostics(output_path: Path | None = None) -> dict[str, Any]:
-    base_dir = output_path.parent if output_path else Path(__file__).resolve().parent.parent / "data"
+    base_dir = output_path.parent if output_path else DATA_DIR
     hw = collect_system_hardware()
     battery = collect_battery_report(base_dir)
     sensors = probe_thermal_and_fan_sensors()
@@ -324,7 +250,7 @@ def run_full_diagnostics(output_path: Path | None = None) -> dict[str, Any]:
     locks = check_undervolt_and_lock_hints(hw)
 
     report = {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": utc_now_iso(),
         "host": platform.node(),
         "os_python": {
             "system": platform.system(),
@@ -349,10 +275,8 @@ def run_full_diagnostics(output_path: Path | None = None) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    base_dir = Path(__file__).resolve().parent.parent
-    out_file = base_dir / "data" / "phase1_diagnostics.json"
-    result = run_full_diagnostics(out_file)
-    print(f"Diagnostico Fase 1 salvo em: {out_file}")
+    result = run_full_diagnostics(DIAGNOSTICS_PATH)
+    print(f"Diagnostico Fase 1 salvo em: {DIAGNOSTICS_PATH}")
     print(f"Modelo: {result.get('hardware', {}).get('computer', {}).get('SystemFamily')} ({result.get('hardware', {}).get('computer', {}).get('Model')})")
     cpus = result.get("hardware", {}).get("cpu") or []
     if cpus:

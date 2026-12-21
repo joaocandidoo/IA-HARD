@@ -37,7 +37,6 @@ class PerformanceOptimizer:
         fg_pid: int,
         fg_process: str,
         fg_category: str,
-        profile: ThermalProfile,
         failsafe: bool = False,
     ) -> dict[str, Any]:
         if failsafe:

@@ -5,16 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import sys
 import threading
 from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-if str(BASE_DIR) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR))
 
 from agent.auth import AuthManager
 from agent.config import REPORTER_HOST, REPORTER_PORT, REPORTS_DIR

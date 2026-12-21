@@ -18,12 +18,21 @@ function showToast(msg) {
 }
 
 async function apiPost(url, body = {}) {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  return await res.json();
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) {
+      window.location.href = '/login';
+      return { ok: false, error: 'Sessão expirada.' };
+    }
+    return await res.json();
+  } catch (e) {
+    showToast('Falha de comunicação com o servidor local.');
+    return { ok: false, error: 'Sem conexão com o servidor.' };
+  }
 }
 
 function drawChart(history) {
@@ -55,6 +64,10 @@ function render(st) {
   currentState = st;
   const t = st.telemetry || {};
   const h = st.health || {};
+
+  if (st.machine_label) {
+    document.getElementById('hw-subtitle').textContent = st.machine_label;
+  }
 
   const modeBadge = document.getElementById('badge-mode');
   modeBadge.textContent = st.dry_run ? 'SIMULAÇÃO (DRY-RUN)' : 'MODO ATIVO';
@@ -120,26 +133,26 @@ function render(st) {
   const alerts = h.replacement_alerts || [];
   const ab = document.getElementById('alerts-box');
   ab.innerHTML = !alerts.length
-    ? '<div class="list-item"><strong style="color:#6ee7b7">Tudo saudável:</strong> nenhuma peça próxima do limite crítico.</div>'
+    ? '<div class="list-item"><strong class="text-ok">Tudo saudável:</strong> nenhuma peça próxima do limite crítico.</div>'
     : alerts.map((a) => `
       <div class="list-item alert-${esc(a.severity)}">
-        <div style="display:flex;justify-content:space-between;gap:8px;">
+        <div class="row-between">
           <strong>${esc(a.component)}</strong>
           <span class="pill ${a.severity === 'alta' ? 'danger' : 'warn'}">${esc(a.urgency)}</span>
         </div>
-        <div style="margin-top:4px;">${esc(a.headline)}</div>
-        <div class="muted" style="margin-top:4px;">${esc(a.detail)}</div>
-        <div style="margin-top:5px;font-size:0.78rem;color:#7dd3fc;">Sugestão: ${esc(a.suggested_part)}</div>
+        <div class="mt-xs">${esc(a.headline)}</div>
+        <div class="muted mt-xs">${esc(a.detail)}</div>
+        <div class="text-hint">Sugestão: ${esc(a.suggested_part)}</div>
       </div>
     `).join('');
 
   const uv = st.undervolt_advisory || {};
   document.getElementById('undervolt-box').innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;">
+    <div class="row-between">
       <strong>${esc(uv.cpu || 'CPU')}</strong>
       <span class="pill warn">${esc(uv.status_badge || 'N/D')}</span>
     </div>
-    <div class="muted" style="margin-top:5px;">${esc(uv.explanation || '')}</div>
+    <div class="muted mt-sm">${esc(uv.explanation || '')}</div>
   `;
 
   const apps = st.approvals_pending || [];
@@ -151,9 +164,9 @@ function render(st) {
       return `
         <div class="list-item alert-media">
           <strong>#${aid} — ${esc(a.title)}</strong>
-          <div class="muted" style="margin-top:3px;">${esc(a.description)}</div>
+          <div class="muted mt-xs">${esc(a.description)}</div>
           <div class="code-preview">${esc(a.command_preview || '')}</div>
-          <div class="btn-group" style="margin-top:8px;">
+          <div class="btn-group mt-sm">
             <button class="ok-btn" onclick="resolveApproval(${aid}, true)">Aprovar e Executar</button>
             <button class="danger-btn" onclick="resolveApproval(${aid}, false)">Rejeitar</button>
           </div>
@@ -168,13 +181,13 @@ function render(st) {
   document.getElementById('bench-box').innerHTML = `
     <div class="list-item">
       <div><strong>Captura ativa:</strong> ${b.active_capture ? `${esc(b.active_capture.toUpperCase())} (${Number(b.active_samples) || 0} amostras)` : 'Nenhuma'}</div>
-      <div class="muted" style="margin-top:4px;">
+      <div class="muted mt-xs">
         <strong>Antes (Baseline):</strong> ${base ? `Temp média ${esc(base.avg_temp_c ?? '--')} °C | RAM ${esc(base.avg_ram_pct ?? '--')}% | Clock ${esc(base.avg_cpu_freq_mhz ?? '--')} MHz` : 'Sem registro'}
       </div>
-      <div class="muted" style="margin-top:2px;">
+      <div class="muted mt-xs">
         <strong>Depois (Otimizado):</strong> ${opt ? `Temp média ${esc(opt.avg_temp_c ?? '--')} °C | RAM ${esc(opt.avg_ram_pct ?? '--')}% | Clock ${esc(opt.avg_cpu_freq_mhz ?? '--')} MHz` : 'Execute uma captura otimizada para comparar'}
       </div>
-      ${d.avg_temp_delta_c != null ? `<div style="margin-top:5px;color:#6ee7b7;font-weight:600;">Delta Térmico: ${d.avg_temp_delta_c > 0 ? '+' : ''}${esc(d.avg_temp_delta_c)} °C | Delta RAM: ${esc(d.avg_ram_delta_pct ?? '--')}%</div>` : ''}
+      ${d.avg_temp_delta_c != null ? `<div class="text-delta">Delta Térmico: ${d.avg_temp_delta_c > 0 ? '+' : ''}${esc(d.avg_temp_delta_c)} °C | Delta RAM: ${esc(d.avg_ram_delta_pct ?? '--')}%</div>` : ''}
     </div>
   `;
 
@@ -183,19 +196,19 @@ function render(st) {
     <tr>
       <td>${esc(p.name)}</td>
       <td class="muted">${Number(p.pid) || 0}</td>
-      <td style="color:${p.cpu_pct >= 15 ? '#fda4af' : '#f1f5f9'}">${esc(p.cpu_pct)}%</td>
-      <td style="color:${p.ram_mb >= 400 ? '#fcd34d' : '#cbd5e1'}">${esc(p.ram_mb)}</td>
+      <td class="${p.cpu_pct >= 15 ? 'text-danger' : ''}">${esc(p.cpu_pct)}%</td>
+      <td class="${p.ram_mb >= 400 ? 'text-warn' : 'muted'}">${esc(p.ram_mb)}</td>
     </tr>
   `).join('');
 
   const acts = (st.recent_actions || []).slice(0, 12);
   document.getElementById('actions-box').innerHTML = acts.map((a) => `
-    <div class="list-item" style="padding:8px 10px;">
-      <div style="display:flex;justify-content:space-between;">
+    <div class="list-item compact">
+      <div class="row-between">
         <strong>${esc(a.action_name)}</strong>
         <span class="pill ${a.execution_mode === 'dry_run' ? 'warn' : a.status === 'blocked' ? 'danger' : 'ok'}">${esc(a.execution_mode)} / ${esc(a.status)}</span>
       </div>
-      <div class="muted" style="margin-top:2px;">${esc(a.reason || '')}</div>
+      <div class="muted mt-xs">${esc(a.reason || '')}</div>
     </div>
   `).join('');
 
@@ -207,12 +220,12 @@ function render(st) {
       `Arquivo: ${db.db_file} (${db.db_size_kb} KB) • ${db.encryption_algo} • KDF: ${db.kdf_algo} • ${db.local_key_protection}`;
     const aud = (db.recent_audit || []).slice(0, 6);
     document.getElementById('db-audit-box').innerHTML = aud.map((ev) => `
-      <div class="list-item" style="margin:0;padding:8px 10px;">
-        <div style="display:flex;justify-content:space-between;font-size:0.78rem;">
+      <div class="list-item audit-item">
+        <div class="row-between">
           <strong>${esc(ev.event_type)}</strong>
           <span class="muted">v${Number(ev.key_version) || 1} • #${esc(ev.record_hash_short)}</span>
         </div>
-        <div class="muted" style="font-size:0.74rem;margin-top:2px;">Ator: ${esc(ev.actor)} • ${esc((ev.ts || '').slice(0, 19).replace('T', ' '))} UTC</div>
+        <div class="muted audit-meta">Ator: ${esc(ev.actor)} • ${esc((ev.ts || '').slice(0, 19).replace('T', ' '))} UTC</div>
       </div>
     `).join('');
   }

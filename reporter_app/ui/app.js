@@ -17,6 +17,24 @@ function toast(msg) {
   window._t = setTimeout(() => { el.style.display = 'none'; }, 4000);
 }
 
+async function apiPost(url, body = {}) {
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) {
+      window.location.href = '/login';
+      return { ok: false };
+    }
+    return await res.json();
+  } catch (e) {
+    toast('Falha de comunicação com o servidor de relatórios.');
+    return { ok: false };
+  }
+}
+
 function statusColor(status) {
   if (status === 'critico') return '#f43f5e';
   if (status === 'atencao') return '#f59e0b';
@@ -101,7 +119,7 @@ function render(d) {
 
   const ac = document.getElementById('alerts-container');
   ac.innerHTML = !alerts.length
-    ? '<div class="alert-item" style="border-left:4px solid var(--emerald);"><div class="alert-comp" style="color:#6ee7b7;">Hardware dentro dos limites nominais</div><div class="alert-detail" style="margin-top:4px;">Qualquer peça próxima do desgaste crítico ou gargalo será sinalizada aqui.</div></div>'
+    ? '<div class="alert-item ok"><div class="alert-comp ok">Hardware dentro dos limites nominais</div><div class="alert-detail mt-xs">Qualquer peça próxima do desgaste crítico ou gargalo será sinalizada aqui.</div></div>'
     : alerts.map((a) => `
       <div class="alert-item ${esc(a.severity)}">
         <div class="alert-top">
@@ -157,15 +175,15 @@ function render(d) {
   const opt = b.latest_optimized;
   const deltas = b.deltas || {};
   document.getElementById('compare-box').innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-      <strong style="font-size:0.88rem;">Comparativo Antes vs. Depois das Otimizações</strong>
+    <div class="compare-head">
+      <strong>Comparativo Antes vs. Depois das Otimizações</strong>
       <span class="panel-sub">${(b.sessions || []).length} sessão(ões) registrada(s)</span>
     </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;font-size:0.82rem;color:var(--ink-2);">
-      <div><strong style="color:var(--amber);">Antes (Baseline):</strong><br>${base ? `Temp ${esc(base.avg_temp_c ?? '--')} °C • RAM ${esc(base.avg_ram_pct ?? '--')}% • Clock ${esc(base.avg_cpu_freq_mhz ?? '--')} MHz` : 'Sem baseline'}</div>
-      <div><strong style="color:var(--emerald);">Depois (Otimizado):</strong><br>${opt ? `Temp ${esc(opt.avg_temp_c ?? '--')} °C • RAM ${esc(opt.avg_ram_pct ?? '--')}% • Clock ${esc(opt.avg_cpu_freq_mhz ?? '--')} MHz` : 'Inicie uma captura no Agente IA para comparar'}</div>
+    <div class="compare-grid">
+      <div><strong class="compare-amber">Antes (Baseline):</strong><br>${base ? `Temp ${esc(base.avg_temp_c ?? '--')} °C • RAM ${esc(base.avg_ram_pct ?? '--')}% • Clock ${esc(base.avg_cpu_freq_mhz ?? '--')} MHz` : 'Sem baseline'}</div>
+      <div><strong class="compare-ok">Depois (Otimizado):</strong><br>${opt ? `Temp ${esc(opt.avg_temp_c ?? '--')} °C • RAM ${esc(opt.avg_ram_pct ?? '--')}% • Clock ${esc(opt.avg_cpu_freq_mhz ?? '--')} MHz` : 'Inicie uma captura no Agente IA para comparar'}</div>
     </div>
-    ${deltas.avg_temp_delta_c != null ? `<div style="margin-top:8px;font-size:0.82rem;color:#6ee7b7;font-weight:600;">Ganho medido: Temp ${deltas.avg_temp_delta_c > 0 ? '+' : ''}${esc(deltas.avg_temp_delta_c)} °C | RAM ${esc(deltas.avg_ram_delta_pct ?? '--')}%</div>` : ''}
+    ${deltas.avg_temp_delta_c != null ? `<div class="compare-delta">Ganho medido: Temp ${deltas.avg_temp_delta_c > 0 ? '+' : ''}${esc(deltas.avg_temp_delta_c)} °C | RAM ${esc(deltas.avg_ram_delta_pct ?? '--')}%</div>` : ''}
   `;
 
   if (d.scheduler) {
@@ -206,34 +224,21 @@ async function loadDashboard() {
 }
 
 async function generateNow() {
-  const res = await fetch('/api/generate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tag: 'manual' }),
-  });
-  const r = await res.json();
+  const r = await apiPost('/api/generate', { tag: 'manual' });
   toast(r.ok ? `Relatório gerado: ${r.files.html} (Score ${r.overall_score}/100)` : 'Erro ao gerar relatório');
   loadDashboard();
 }
 
 async function updateScheduler() {
   const mins = Number(document.getElementById('sched-interval').value || 30);
-  await fetch('/api/scheduler', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ interval_minutes: mins, enabled: schedState.enabled }),
-  });
-  toast(`Relatórios configurados a cada ${mins} min.`);
+  const r = await apiPost('/api/scheduler', { interval_minutes: mins, enabled: schedState.enabled });
+  if (r.ok) toast(`Relatórios configurados a cada ${mins} min.`);
   loadDashboard();
 }
 
 async function toggleScheduler() {
-  await fetch('/api/scheduler', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ enabled: !schedState.enabled }),
-  });
-  toast(!schedState.enabled ? 'Agendador ativado.' : 'Agendador pausado.');
+  const r = await apiPost('/api/scheduler', { enabled: !schedState.enabled });
+  if (r.ok) toast(!schedState.enabled ? 'Agendador ativado.' : 'Agendador pausado.');
   loadDashboard();
 }
 

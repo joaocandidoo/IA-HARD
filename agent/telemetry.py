@@ -6,7 +6,6 @@ import json
 import logging
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +16,7 @@ from .config import (
     DEEP_POLL_INTERVAL_SEC,
     DIAGNOSTICS_PATH,
 )
+from .storage import utc_now_iso
 from .win32_native import (
     NativeCpuTracker,
     get_foreground_app,
@@ -122,6 +122,31 @@ $out | ConvertTo-Json -Depth 4 -Compress
 """
 
 
+def parse_battery_xml(xml_path: Path) -> list[dict[str, Any]]:
+    """Extrai dados de capacidade e ciclos das baterias do XML gerado pelo powercfg."""
+    root = ET.parse(xml_path).getroot()
+    ns = {"b": "http://schemas.microsoft.com/battery/2012"}
+    batteries: list[dict[str, Any]] = []
+    for el in root.findall(".//b:Batteries/b:Battery", ns):
+        design = int(el.findtext("b:DesignCapacity", default="0", namespaces=ns) or 0)
+        full = int(el.findtext("b:FullChargeCapacity", default="0", namespaces=ns) or 0)
+        cycles = int(el.findtext("b:CycleCount", default="0", namespaces=ns) or 0)
+        health_pct = round((full / design) * 100.0, 2) if design > 0 else None
+        batteries.append(
+            {
+                "id": el.findtext("b:Id", default="", namespaces=ns).strip(),
+                "manufacturer": el.findtext("b:Manufacturer", default="", namespaces=ns).strip(),
+                "chemistry": el.findtext("b:Chemistry", default="", namespaces=ns).strip(),
+                "design_capacity_mwh": design,
+                "full_charge_capacity_mwh": full,
+                "cycle_count": cycles,
+                "health_percent": health_pct,
+                "wear_percent": round(100.0 - health_pct, 2) if health_pct is not None else None,
+            }
+        )
+    return batteries
+
+
 def classify_foreground_process(process_name: str) -> str:
     low = (process_name or "").strip().lower()
     for cat, names in APP_CATEGORIES.items():
@@ -175,26 +200,10 @@ class TelemetryCollector:
 
     def _parse_battery_xml(self, xml_path: Path) -> dict[str, Any]:
         try:
-            root = ET.parse(xml_path).getroot()
-            ns = {"b": "http://schemas.microsoft.com/battery/2012"}
-            el = root.find(".//b:Batteries/b:Battery", ns)
-            if el is None:
+            batteries = parse_battery_xml(xml_path)
+            if not batteries:
                 return {"available": False}
-            design = int(el.findtext("b:DesignCapacity", default="0", namespaces=ns) or 0)
-            full = int(el.findtext("b:FullChargeCapacity", default="0", namespaces=ns) or 0)
-            cycles = int(el.findtext("b:CycleCount", default="0", namespaces=ns) or 0)
-            health_pct = round((full / design) * 100.0, 2) if design > 0 else None
-            return {
-                "available": True,
-                "id": el.findtext("b:Id", default="", namespaces=ns).strip(),
-                "manufacturer": el.findtext("b:Manufacturer", default="", namespaces=ns).strip(),
-                "chemistry": el.findtext("b:Chemistry", default="", namespaces=ns).strip(),
-                "design_capacity_mwh": design,
-                "full_charge_capacity_mwh": full,
-                "cycle_count": cycles,
-                "health_percent": health_pct,
-                "wear_percent": round(100.0 - health_pct, 2) if health_pct is not None else None,
-            }
+            return {"available": True, **batteries[0]}
         except (OSError, ET.ParseError, ValueError) as exc:
             log.warning("Erro ao interpretar battery_report.xml: %s", exc)
             return {"available": False}
@@ -210,9 +219,6 @@ class TelemetryCollector:
 
     def get_hardware_profile(self) -> dict[str, Any]:
         return self._hardware_profile
-
-    def get_battery_health(self) -> dict[str, Any]:
-        return self._cached_battery_health
 
     def _poll_deep_cim(self) -> None:
         ok, stdout, err = run_powershell(_DEEP_CIM_PS, timeout=12)
@@ -248,7 +254,7 @@ class TelemetryCollector:
         est_power_w = round(4.5 + (load_factor * 38.5) + (gpu_pct / 100.0 * 7.0), 1)
 
         return {
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "ts": utc_now_iso(),
             "is_admin": self._is_admin,
             "temp_c": self._cached_deep.get("temp_c"),
             "temp_source": self._cached_deep.get("temp_source", "unavailable"),

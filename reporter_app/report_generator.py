@@ -6,14 +6,8 @@ import html
 import json
 import logging
 import re
-import sys
 from datetime import datetime
-from pathlib import Path
 from typing import Any
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-if str(BASE_DIR) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR))
 
 from agent.benchmark_logger import BenchmarkLogger
 from agent.config import DIAGNOSTICS_PATH, REPORTS_DIR

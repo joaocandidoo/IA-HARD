@@ -13,6 +13,7 @@ from .config import (
     FAILSAFE_RELEASE_TEMP_C,
     FAILSAFE_SUSTAINED_SECONDS,
     FAILSAFE_TEMP_C,
+    LENOVO_FAN_BALANCED,
     POWERCFG_PERFBOOSTMODE,
     POWERCFG_PROCTHROTTLEMAX,
     POWERCFG_PROCTHROTTLEMIN,
@@ -20,7 +21,13 @@ from .config import (
     PROTECTED_PROCESSES,
 )
 from .storage import AgentStorage
-from .win32_native import is_admin, run_command, run_powershell
+from .win32_native import (
+    build_lenovo_fan_script,
+    build_powercfg_commands,
+    is_admin,
+    run_command,
+    run_powershell,
+)
 
 HARD_FORBIDDEN_ACTIONS = frozenset(
     {
@@ -49,7 +56,6 @@ class GuardrailDecision:
     requires_approval: bool = False
     blocked_reason: str = ""
     approval_id: int | None = None
-    dry_run_preview: str = ""
 
 
 @dataclass
@@ -57,7 +63,6 @@ class ThermalFailsafeState:
     active: bool = False
     hot_since: float | None = None
     cool_since: float | None = None
-    trigger_temp_c: float | None = None
     events_count: int = 0
     last_reason: str = ""
 
@@ -101,9 +106,8 @@ class SafetyGuardrails:
         if self.storage.get_original_factory_snapshot() is None:
             self.storage.save_factory_snapshot(self.capture_current_system_state(), is_original=True)
 
-    def _trigger_failsafe(self, temp_c: float, reason: str) -> tuple[bool, str]:
+    def _trigger_failsafe(self, reason: str) -> tuple[bool, str]:
         self.failsafe.active = True
-        self.failsafe.trigger_temp_c = temp_c
         self.failsafe.events_count += 1
         self.failsafe.cool_since = None
         self.failsafe.last_reason = reason
@@ -118,7 +122,7 @@ class SafetyGuardrails:
         if not self.failsafe.active:
             if temp_c >= FAILSAFE_EXTREME_TEMP_C:
                 return self._trigger_failsafe(
-                    temp_c, f"FAILSAFE IMEDIATO: temperatura atingiu {temp_c:.1f} °C (>= {FAILSAFE_EXTREME_TEMP_C:.0f} °C)."
+                    f"FAILSAFE IMEDIATO: temperatura atingiu {temp_c:.1f} °C (>= {FAILSAFE_EXTREME_TEMP_C:.0f} °C)."
                 )
             if temp_c >= FAILSAFE_TEMP_C:
                 if self.failsafe.hot_since is None:
@@ -126,7 +130,7 @@ class SafetyGuardrails:
                 elif (now - self.failsafe.hot_since) >= FAILSAFE_SUSTAINED_SECONDS:
                     extra = f" (throttling={throttle_reasons})" if throttle_reasons else ""
                     return self._trigger_failsafe(
-                        temp_c, f"FAILSAFE TÉRMICO ATIVADO: {temp_c:.1f} °C por >= {FAILSAFE_SUSTAINED_SECONDS:.0f}s{extra}."
+                        f"FAILSAFE TÉRMICO ATIVADO: {temp_c:.1f} °C por >= {FAILSAFE_SUSTAINED_SECONDS:.0f}s{extra}."
                     )
             else:
                 self.failsafe.hot_since = None
@@ -193,7 +197,6 @@ class SafetyGuardrails:
                 requires_approval=True,
                 approval_id=approval_id,
                 blocked_reason=f"Ação '{title}' aguarda sua aprovação explícita (ID #{approval_id}).",
-                dry_run_preview=command_preview,
             )
 
         if self.dry_run and not human_approved:
@@ -202,10 +205,9 @@ class SafetyGuardrails:
                 allowed=False,
                 requires_approval=False,
                 blocked_reason="Modo Simulação (Dry-Run) ativo — nenhuma alteração aplicada.",
-                dry_run_preview=command_preview,
             )
 
-        return GuardrailDecision(allowed=True, dry_run_preview=command_preview)
+        return GuardrailDecision(allowed=True)
 
     def restore_factory_defaults(self, execute: bool | None = None) -> dict[str, Any]:
         """Reaplica os valores salvos no primeiro snapshot do sistema."""
@@ -224,18 +226,16 @@ class SafetyGuardrails:
         ac_min = 5 if pmin.get("ac") is None else pmin["ac"]
         dc_min = 5 if pmin.get("dc") is None else pmin["dc"]
 
-        commands: list[list[str]] = [
-            ["powercfg", "/setactive", scheme],
-            ["powercfg", "/setacvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMAX, str(ac_max)],
-            ["powercfg", "/setdcvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMAX, str(dc_max)],
-            ["powercfg", "/setacvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMIN, str(ac_min)],
-            ["powercfg", "/setdcvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMIN, str(dc_min)],
-        ]
-        if boost.get("ac") is not None:
-            commands.append(["powercfg", "/setacvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PERFBOOSTMODE, str(boost["ac"])])
-        if boost.get("dc") is not None:
-            commands.append(["powercfg", "/setdcvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PERFBOOSTMODE, str(boost["dc"])])
-        commands.append(["powercfg", "/setactive", scheme])
+        commands = build_powercfg_commands(
+            scheme=scheme,
+            max_ac=ac_max,
+            max_dc=dc_max,
+            min_ac=ac_min,
+            min_dc=dc_min,
+            boost_ac=boost.get("ac"),
+            boost_dc=boost.get("dc"),
+            activate_first=True,
+        )
 
         preview = "\n".join(" ".join(c) for c in commands)
         should_exec = (not self.dry_run) if execute is None else execute
@@ -252,12 +252,7 @@ class SafetyGuardrails:
             results.append({"cmd": " ".join(cmd), "ok": ok, "stderr": err})
 
         if is_admin():
-            ps_fan = (
-                "$gz = Get-CimInstance -Namespace root\\WMI -ClassName LENOVO_GAMEZONE_DATA -ErrorAction SilentlyContinue | Select-Object -First 1; "
-                "if ($gz) { Invoke-CimMethod -InputObject $gz -MethodName SetFanCooling -Arguments @{Data=0} -ErrorAction SilentlyContinue | Out-Null; "
-                "Invoke-CimMethod -InputObject $gz -MethodName SetSmartFanMode -Arguments @{Data=2} -ErrorAction SilentlyContinue | Out-Null }"
-            )
-            run_powershell(ps_fan, timeout=10)
+            run_powershell(build_lenovo_fan_script(LENOVO_FAN_BALANCED, cooling_boost=0, silent=True), timeout=10)
 
         all_ok = all(r["ok"] for r in results)
         self.storage.log_action(

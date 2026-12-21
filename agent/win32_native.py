@@ -10,13 +10,18 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+from .config import (
+    POWERCFG_PERFBOOSTMODE,
+    POWERCFG_PROCTHROTTLEMAX,
+    POWERCFG_PROCTHROTTLEMIN,
+    POWERCFG_SUB_PROCESSOR,
+)
+
 log = logging.getLogger(__name__)
 
-IDLE_PRIORITY_CLASS = 0x00000040
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 NORMAL_PRIORITY_CLASS = 0x00000020
 ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
-HIGH_PRIORITY_CLASS = 0x00000080
 
 PROCESS_SET_INFORMATION = 0x0200
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -96,6 +101,47 @@ def run_powershell(script: str, timeout: int = 12) -> tuple[bool, str, str]:
     return run_command(cmd, timeout=timeout)
 
 
+def build_powercfg_commands(
+    scheme: str,
+    max_ac: int,
+    max_dc: int,
+    min_ac: int,
+    min_dc: int,
+    boost_ac: int | None = None,
+    boost_dc: int | None = None,
+    activate_first: bool = False,
+) -> list[list[str]]:
+    """Monta a sequência de comandos powercfg para ajustar limites de CPU em AC e bateria."""
+    commands: list[list[str]] = []
+    if activate_first:
+        commands.append(["powercfg", "/setactive", scheme])
+    commands.extend(
+        [
+            ["powercfg", "/setacvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMAX, str(max_ac)],
+            ["powercfg", "/setdcvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMAX, str(max_dc)],
+            ["powercfg", "/setacvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMIN, str(min_ac)],
+            ["powercfg", "/setdcvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PROCTHROTTLEMIN, str(min_dc)],
+        ]
+    )
+    if boost_ac is not None:
+        commands.append(["powercfg", "/setacvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PERFBOOSTMODE, str(boost_ac)])
+    if boost_dc is not None:
+        commands.append(["powercfg", "/setdcvalueindex", scheme, POWERCFG_SUB_PROCESSOR, POWERCFG_PERFBOOSTMODE, str(boost_dc)])
+    commands.append(["powercfg", "/setactive", scheme])
+    return commands
+
+
+def build_lenovo_fan_script(fan_mode: int, cooling_boost: int, silent: bool = False) -> str:
+    """Gera comando PowerShell para alterar modo SmartFan/FanCooling na interface WMI Lenovo."""
+    err_act = "SilentlyContinue" if silent else "Stop"
+    calls = (
+        f"Invoke-CimMethod -InputObject $gz -MethodName SetSmartFanMode -Arguments @{{Data={fan_mode}}} -ErrorAction {err_act} | Out-Null; "
+        f"Invoke-CimMethod -InputObject $gz -MethodName SetFanCooling -Arguments @{{Data={cooling_boost}}} -ErrorAction {err_act} | Out-Null"
+    )
+    query = f"$gz = Get-CimInstance -Namespace root\\WMI -ClassName LENOVO_GAMEZONE_DATA -ErrorAction {err_act} | Select-Object -First 1"
+    return f"{query}; if ($gz) {{ {calls} }}" if silent else f"{query}; {calls}"
+
+
 def _ft_to_int(ft: FILETIME) -> int:
     return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
 
@@ -170,7 +216,7 @@ def get_power_status() -> dict[str, Any]:
     }
 
 
-def get_process_image_name(pid: int) -> str | None:
+def _get_process_image_name(pid: int) -> str | None:
     if pid <= 4:
         return "System"
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -203,7 +249,7 @@ def get_foreground_app() -> dict[str, Any]:
 
     return {
         "pid": int(pid.value),
-        "process_name": get_process_image_name(pid.value) or f"pid_{pid.value}",
+        "process_name": _get_process_image_name(pid.value) or f"pid_{pid.value}",
         "window_title": title,
     }
 

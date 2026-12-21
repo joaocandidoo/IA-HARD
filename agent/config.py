@@ -11,7 +11,6 @@ REPORTS_DIR = BASE_DIR / "reports"
 BACKUPS_DIR = DATA_DIR / "backups"
 TLS_DIR = DATA_DIR / "tls"
 DB_PATH = DATA_DIR / "secure_vault.db"
-LEGACY_DB_PATH = DATA_DIR / "thermal_agent.db"
 DPAPI_KEY_PATH = DATA_DIR / "vault.dpapi"
 DIAGNOSTICS_PATH = DATA_DIR / "phase1_diagnostics.json"
 
@@ -91,7 +90,7 @@ APP_CATEGORIES = {
         "valorant.exe", "cs2.exe", "gta5.exe", "fortniteclient-win64-shipping.exe",
         "league of legends.exe", "minecraft.exe", "javaw.exe", "robloxplayerbeta.exe",
         "cyberpunk2077.exe", "eldenring.exe", "fc24.exe", "fc25.exe", "dota2.exe",
-        "genshinimpact.exe", "steamwebhelper.exe", "epicgameslauncher.exe",
+        "genshinimpact.exe", "epicgameslauncher.exe",
     },
     "heavy_creative": {
         "blender.exe", "premiere.exe", "adobe premiere pro.exe", "afterfx.exe",
