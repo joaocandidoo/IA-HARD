@@ -22,7 +22,7 @@
       }
     },
     {
-      "label": "Iniciar Thermal AI Agent (Porta 8765)",
+      "label": "Iniciar IA-HARD (Porta 8765)",
       "type": "shell",
       "command": "py -m agent.web_server",
       "options": {
@@ -30,7 +30,7 @@
       }
     },
     {
-      "label": "Iniciar Painel de Relatorios (Porta 8788)",
+      "label": "Iniciar IA-HARD Studio - Relatorios (Porta 8788)",
       "type": "shell",
       "command": "py -m reporter_app.reporter_server --interval 30",
       "options": {

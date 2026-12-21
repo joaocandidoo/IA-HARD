@@ -239,7 +239,7 @@ async function setProfile(id) {
 
 async function setAutoMode(enabled) {
   await apiPost('/api/auto_mode', { enabled });
-  showToast('Modo IA Adaptativa ativado.');
+  showToast('Modo IA-HARD Adaptativa ativado.');
   fetchState();
 }
 

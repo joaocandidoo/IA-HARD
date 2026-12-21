@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Thermal AI Agent — Controlador Térmico e de Desempenho</title>
+  <title>IA-HARD — Controlador Térmico e de Desempenho</title>
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/app.js" defer></script>
 </head>
@@ -11,21 +11,21 @@
 <div class="container">
   <header>
     <div class="brand">
-      <h1>Thermal AI Agent <span id="badge-mode" class="pill warn">SIMULAÇÃO</span></h1>
+      <h1>IA-HARD <span id="badge-mode" class="pill warn">SIMULAÇÃO</span></h1>
       <div class="sub" id="hw-subtitle">Carregando especificações do hardware...</div>
     </div>
     <div class="pill-row">
       <span id="badge-admin" class="pill warn">Usuário Padrão</span>
       <span id="badge-failsafe" class="pill ok">Failsafe 85 °C: OK</span>
       <span id="badge-power" class="pill info">Tomada AC</span>
-      <a class="btn-link" href="http://127.0.0.1:8788" target="_blank">Abrir Painel de Relatórios &rarr;</a>
+      <a class="btn-link" href="http://127.0.0.1:8788" target="_blank">Abrir IA-HARD Studio &rarr;</a>
       <a class="btn-link danger-btn" href="/logout">Sair (admin)</a>
     </div>
   </header>
 
   <div id="ai-banner" class="banner">
     <div>
-      <div class="kpi-label">Decisão do Motor de IA em Tempo Real</div>
+      <div class="kpi-label">Decisão do Motor IA-HARD em Tempo Real</div>
       <div id="ai-reasoning" class="ai-reasoning">Carregando telemetria...</div>
     </div>
     <div class="btn-group">
@@ -75,7 +75,7 @@
         <span id="fg-pill" class="pill info">App em foco: --</span>
       </h2>
       <div class="btn-group mb-md">
-        <button id="btn-auto" onclick="setAutoMode(true)">IA Adaptativa (Auto)</button>
+        <button id="btn-auto" onclick="setAutoMode(true)">IA-HARD Adaptativa (Auto)</button>
         <button id="btn-quiet" onclick="setProfile('quiet')">Frio / Silencioso</button>
         <button id="btn-balanced" onclick="setProfile('balanced')">Equilibrado (Fluxo Ideal)</button>
         <button id="btn-performance" onclick="setProfile('performance')">Desempenho Máximo</button>
@@ -124,7 +124,7 @@
         <thead><tr><th>Processo</th><th>PID</th><th>CPU %</th><th>RAM MB</th></tr></thead>
         <tbody id="proc-tbody"></tbody>
       </table>
-      <h2 class="mt-md">Log Recente do Agente (Simulação &amp; Ações)</h2>
+      <h2 class="mt-md">Log Recente do IA-HARD (Simulação &amp; Ações)</h2>
       <div id="actions-box" class="scroll-actions"></div>
     </div>
   </div>

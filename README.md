@@ -1,6 +1,6 @@
-# Thermal AI Agent & Hardware Intelligence Studio
+# IA-HARD & IA-HARD Studio
 
-Agente de IA dedicado exclusivamente ao **gerenciamento térmico, controle de fluxo ideal, otimização de desempenho e monitoramento preditivo de vida útil de peças**, arquitetado sob medida para o hardware real diagnosticado na Fase 1.
+**IA-HARD** é um controlador inteligente dedicado exclusivamente ao **gerenciamento térmico, controle de fluxo ideal, otimização de desempenho e monitoramento preditivo de vida útil de peças**, arquitetado sob medida para o hardware real diagnosticado na Fase 1.
 
 ---
 
@@ -21,7 +21,7 @@ Agente de IA dedicado exclusivamente ao **gerenciamento térmico, controle de fl
 
 ## 2. Arquitetura (2 Programas Independentes)
 
-1. **Agente de IA Térmico (`agent/` + `agent_ui/` — porta `8765`):**
+1. **IA-HARD — Controlador Térmico e de Desempenho (`agent/` + `agent_ui/` — porta `8765`):**
    - `scripts/phase1_diagnostics.py` — Inspeção 100% somente leitura do hardware, sensores e bloqueios.
    - `agent/telemetry.py` & `agent/win32_native.py` — Telemetria ultraleve em Python stdlib + Win32 `ctypes` (<0.5% CPU, ~25 MB RAM).
    - `agent/crypto_vault.py`, `agent/storage.py` & `agent/auth.py` — Cofre SQLite criptografado ponta a ponta (`AES-256-GCM`, `Scrypt`, cadeia `HMAC-SHA256`, DPAPI + ACL NTFS).
@@ -33,7 +33,7 @@ Agente de IA dedicado exclusivamente ao **gerenciamento térmico, controle de fl
    - `agent/health_advisor.py` — Motor preditivo que detecta limites de desgaste/gargalo em RAM, Bateria, SSD, Refrigeração/Pasta Térmica, CPU e GPU.
    - `agent/benchmark_logger.py` — Logs comparativos **Antes vs. Depois** das otimizações.
 
-2. **Hardware Intelligence Studio — Painel de Relatórios Separado (`reporter_app/` — porta `8788`):**
+2. **IA-HARD Studio — Painel de Relatórios Separado (`reporter_app/` — porta `8788`):**
    - Programa independente com design gráfico profissional, gauge vetorial de saúde global, radar proativo de **alertas de troca/upgrade de peças**, curva histórica SVG, comparativo Antes vs. Depois e **agendador automático** de relatórios em **HTML imprimível/PDF**, **Markdown** e **JSON** na pasta `reports/`.
 
 ---

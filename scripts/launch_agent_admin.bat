@@ -8,7 +8,7 @@ if %errorlevel% neq 0 (
 )
 cd /d "%~dp0.."
 echo ============================================================
-echo   Thermal AI Agent [ADMINISTRADOR] - Inicia em DRY-RUN seguro
+echo   IA-HARD [ADMINISTRADOR] - Inicia em DRY-RUN seguro
 echo   Desbloqueia leitura/controle Lenovo GameZone WMI e powercfg
 echo   Painel Web: http://127.0.0.1:8765
 echo ============================================================

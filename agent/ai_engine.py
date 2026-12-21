@@ -58,7 +58,7 @@ def _format_machine_label(diagnostics: dict[str, Any]) -> str:
     return " • ".join(p for p in parts if p) or "Hardware Local"
 
 
-class ThermalAIAgent:
+class IAHardAgent:
     def __init__(self, dry_run: bool = True, auto_mode: bool = True) -> None:
         self.storage = AgentStorage()
         self.telemetry = TelemetryCollector()
@@ -308,7 +308,7 @@ class ThermalAIAgent:
                     log.exception("Erro no ciclo de telemetria do agente")
                 self._stop_event.wait(FAST_POLL_INTERVAL_SEC)
 
-        self._thread = threading.Thread(target=_loop, name="ThermalAIAgentLoop", daemon=True)
+        self._thread = threading.Thread(target=_loop, name="IAHardLoop", daemon=True)
         self._thread.start()
 
     def stop_background_loop(self) -> None:

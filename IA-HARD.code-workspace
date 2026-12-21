@@ -1,15 +1,15 @@
 {
   "folders": [
     {
-      "name": "01 - Agente de IA e Banco Seguro (agent)",
+      "name": "01 - IA-HARD e Banco Seguro (agent)",
       "path": "agent"
     },
     {
-      "name": "02 - Interface Web do Agente (agent_ui)",
+      "name": "02 - Interface Web IA-HARD (agent_ui)",
       "path": "agent_ui"
     },
     {
-      "name": "03 - Programa de Relatorios (reporter_app)",
+      "name": "03 - IA-HARD Studio - Relatorios (reporter_app)",
       "path": "reporter_app"
     },
     {

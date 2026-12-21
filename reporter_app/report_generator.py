@@ -134,7 +134,7 @@ class HardwareReportGenerator:
         alerts = h.get("replacement_alerts") or []
 
         lines = [
-            "# Relatório de Saúde de Hardware & Controle Térmico",
+            "# IA-HARD — Relatório de Saúde de Hardware & Controle Térmico",
             f"**Gerado em:** {payload['generated_at_local']}  ",
             f"**Equipamento:** {m['manufacturer']} {m['family']} (`{m['model']}`, BIOS `{m['bios']}`)  ",
             f"**SO:** {m['os']} | **CPU:** {m['cpu']} | **GPU:** {m['gpu']} | **SSD:** {m['ssd']}",
@@ -226,7 +226,7 @@ class HardwareReportGenerator:
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8">
-<title>Relatório — {html.escape(m['family'])} ({html.escape(payload['generated_at_local'])})</title>
+<title>IA-HARD — Relatório {html.escape(m['family'])} ({html.escape(payload['generated_at_local'])})</title>
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{ font-family: 'Segoe UI', system-ui, sans-serif; background: #070b14; color: #e2e8f0; padding: 32px; line-height: 1.5; font-variant-numeric: tabular-nums; }}
@@ -277,7 +277,7 @@ class HardwareReportGenerator:
 <div class="sheet">
   <div class="hero">
     <div>
-      <div class="eyebrow">Hardware Health &amp; Thermal Report</div>
+      <div class="eyebrow">IA-HARD Studio • Hardware Health &amp; Thermal Report</div>
       <h1>{html.escape(m['manufacturer'])} {html.escape(m['family'])}</h1>
       <div class="meta">Modelo {html.escape(m['model'])} • BIOS {html.escape(m['bios'])} • {html.escape(m['cpu'])} • {html.escape(payload['generated_at_local'])}</div>
       <div class="summary">{html.escape(h['summary'])}</div>
@@ -300,7 +300,7 @@ class HardwareReportGenerator:
   <section><h2>Alertas de Limite e Substituição de Peças</h2>{alerts_html}</section>
   <section><h2>Saúde por Componente</h2><div class="grid-comp">{comp_cards}</div></section>
   <section><h2>Tendência Histórica (Temp °C • CPU % • RAM %)</h2><div class="chart"><svg viewBox="0 0 680 160" style="width:100%;height:160px;display:block;">{svg_lines}</svg></div></section>
-  <footer>Hardware Health Reporter • Thermal AI Agent</footer>
+  <footer>IA-HARD Studio • Relatório de Saúde de Hardware</footer>
 </div>
 </body>
 </html>"""

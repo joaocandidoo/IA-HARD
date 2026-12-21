@@ -29,7 +29,7 @@ class SecureHTTPHandler(BaseHTTPRequestHandler):
 
     auth: AuthManager
     ui_dir: Path
-    app_title: str = "Thermal AI"
+    app_title: str = "IA-HARD"
     app_subtitle: str = ""
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002

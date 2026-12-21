@@ -181,7 +181,7 @@ function render(d) {
     </div>
     <div class="compare-grid">
       <div><strong class="compare-amber">Antes (Baseline):</strong><br>${base ? `Temp ${esc(base.avg_temp_c ?? '--')} °C • RAM ${esc(base.avg_ram_pct ?? '--')}% • Clock ${esc(base.avg_cpu_freq_mhz ?? '--')} MHz` : 'Sem baseline'}</div>
-      <div><strong class="compare-ok">Depois (Otimizado):</strong><br>${opt ? `Temp ${esc(opt.avg_temp_c ?? '--')} °C • RAM ${esc(opt.avg_ram_pct ?? '--')}% • Clock ${esc(opt.avg_cpu_freq_mhz ?? '--')} MHz` : 'Inicie uma captura no Agente IA para comparar'}</div>
+      <div><strong class="compare-ok">Depois (Otimizado):</strong><br>${opt ? `Temp ${esc(opt.avg_temp_c ?? '--')} °C • RAM ${esc(opt.avg_ram_pct ?? '--')}% • Clock ${esc(opt.avg_cpu_freq_mhz ?? '--')} MHz` : 'Inicie uma captura no IA-HARD para comparar'}</div>
     </div>
     ${deltas.avg_temp_delta_c != null ? `<div class="compare-delta">Ganho medido: Temp ${deltas.avg_temp_delta_c > 0 ? '+' : ''}${esc(deltas.avg_temp_delta_c)} °C | RAM ${esc(deltas.avg_ram_delta_pct ?? '--')}%</div>` : ''}
   `;

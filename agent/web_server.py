@@ -1,4 +1,4 @@
-"""Servidor HTTP do painel de controle do Thermal AI Agent (porta padrão 8765)."""
+"""Servidor HTTP do painel de controle do IA-HARD (porta padrão 8765)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import argparse
 from http.server import ThreadingHTTPServer
 from typing import Any
 
-from agent.ai_engine import ThermalAIAgent
+from agent.ai_engine import IAHardAgent
 from agent.auth import AuthManager
 from agent.config import AGENT_HOST, AGENT_PORT, BASE_DIR
 from agent.http_base import SecureHTTPHandler, wrap_server_tls
@@ -14,9 +14,9 @@ from agent.http_base import SecureHTTPHandler, wrap_server_tls
 UI_DIR = BASE_DIR / "agent_ui"
 
 
-def make_handler(agent: ThermalAIAgent, auth: AuthManager) -> type[SecureHTTPHandler]:
+def make_handler(agent: IAHardAgent, auth: AuthManager) -> type[SecureHTTPHandler]:
     class AgentHTTPHandler(SecureHTTPHandler):
-        app_title = "Thermal AI Agent"
+        app_title = "IA-HARD"
         app_subtitle = "Controlador Térmico e de Desempenho"
         ui_dir = UI_DIR
 
@@ -73,7 +73,7 @@ def run_server(
     auto_mode: bool = True,
     use_https: bool = False,
 ) -> None:
-    agent = ThermalAIAgent(dry_run=dry_run, auto_mode=auto_mode)
+    agent = IAHardAgent(dry_run=dry_run, auto_mode=auto_mode)
     auth = AuthManager(storage=agent.storage)
     agent.start_background_loop()
     server = ThreadingHTTPServer((host, port), make_handler(agent, auth))
@@ -81,18 +81,18 @@ def run_server(
     if use_https:
         wrap_server_tls(server)
 
-    print(f"[ThermalAI Agent] {scheme}://{host}:{port} | Dry-Run: {dry_run} | Admin OS: {agent.latest_sample.get('is_admin')}")
+    print(f"[IA-HARD] {scheme}://{host}:{port} | Dry-Run: {dry_run} | Admin OS: {agent.latest_sample.get('is_admin')}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[ThermalAI Agent] Encerrando...")
+        print("\n[IA-HARD] Encerrando...")
     finally:
         agent.stop_background_loop()
         server.server_close()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Servidor web do Thermal AI Agent")
+    parser = argparse.ArgumentParser(description="Servidor web do IA-HARD")
     parser.add_argument("--host", default=AGENT_HOST)
     parser.add_argument("--port", type=int, default=AGENT_PORT)
     parser.add_argument("--live", action="store_true", help="Inicia fora do modo Dry-Run")

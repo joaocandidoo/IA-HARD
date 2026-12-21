@@ -1,15 +1,15 @@
-"""Interface de linha de comando (CLI) para operar o Thermal AI Agent no terminal."""
+"""Interface de linha de comando (CLI) para operar o IA-HARD no terminal."""
 
 from __future__ import annotations
 
 import argparse
 
-from agent.ai_engine import ThermalAIAgent
+from agent.ai_engine import IAHardAgent
 
 _HELP_TEXT = "Comandos: status | quiet | balanced | performance | auto | live | dryrun | approvals | approve <id> | reject <id> | reset | quit"
 
 
-def print_status(agent: ThermalAIAgent) -> None:
+def print_status(agent: IAHardAgent) -> None:
     st = agent.get_full_state()
     t = st["telemetry"]
     h = st["health"] or {}
@@ -17,7 +17,7 @@ def print_status(agent: ThermalAIAgent) -> None:
     fan_str = f"{t['fan_rpm']} RPM" if t.get("fan_rpm") is not None else "EC automatico (requer Admin/WMI)"
 
     print("\n" + "=" * 72)
-    print(f" THERMAL AI AGENT  |  Admin: {'SIM' if st['is_admin'] else 'NAO'}  |  Modo: {'DRY-RUN' if st['dry_run'] else 'ATIVO'}")
+    print(f" IA-HARD  |  Admin: {'SIM' if st['is_admin'] else 'NAO'}  |  Modo: {'DRY-RUN' if st['dry_run'] else 'ATIVO'}")
     print("=" * 72)
     print(f" Perfil Ativo  : {st['active_profile']['name']} (AC {st['active_profile']['max_proc_ac']}% / DC {st['active_profile']['max_proc_dc']}%) | Auto: {'ON' if st['auto_mode'] else 'OFF'}")
     print(f" Failsafe 85C  : {'ATIVO' if st['failsafe']['active'] else 'Normal'}")
@@ -40,14 +40,14 @@ def print_status(agent: ThermalAIAgent) -> None:
 
 
 def interactive_cli(dry_run: bool = True) -> None:
-    agent = ThermalAIAgent(dry_run=dry_run, auto_mode=True)
+    agent = IAHardAgent(dry_run=dry_run, auto_mode=True)
     agent.start_background_loop()
     print_status(agent)
     print(_HELP_TEXT)
 
     try:
         while True:
-            cmd = input("\nthermal-ai> ").strip()
+            cmd = input("\nia-hard> ").strip()
             if not cmd:
                 continue
             parts = cmd.split()
@@ -90,11 +90,11 @@ def interactive_cli(dry_run: bool = True) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="CLI do Thermal AI Agent")
+    parser = argparse.ArgumentParser(description="CLI do IA-HARD")
     parser.add_argument("--once", action="store_true", help="Mostra um snapshot e encerra")
     parser.add_argument("--live", action="store_true", help="Inicia fora do modo Dry-Run")
     args = parser.parse_args()
     if args.once:
-        print_status(ThermalAIAgent(dry_run=not args.live, auto_mode=True))
+        print_status(IAHardAgent(dry_run=not args.live, auto_mode=True))
     else:
         interactive_cli(dry_run=not args.live)

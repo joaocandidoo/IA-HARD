@@ -1,4 +1,4 @@
-"""Servidor HTTP do Hardware Intelligence Studio (porta padrão 8788)."""
+"""Servidor HTTP do IA-HARD Studio (porta padrão 8788)."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ class ReporterService:
 
 def make_handler(service: ReporterService, auth: AuthManager) -> type[SecureHTTPHandler]:
     class ReporterHTTPHandler(SecureHTTPHandler):
-        app_title = "Hardware Intelligence Studio"
+        app_title = "IA-HARD Studio"
         app_subtitle = "Painel de Relatórios e Vida Útil de Peças"
         ui_dir = UI_DIR
 
@@ -125,18 +125,18 @@ def run_reporter(
     if use_https:
         wrap_server_tls(server)
 
-    print(f"[Hardware Reporter] {scheme}://{host}:{port} | Intervalo: {interval_minutes} min | Pasta: {REPORTS_DIR}")
+    print(f"[IA-HARD Studio] {scheme}://{host}:{port} | Intervalo: {interval_minutes} min | Pasta: {REPORTS_DIR}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[Hardware Reporter] Encerrando...")
+        print("\n[IA-HARD Studio] Encerrando...")
     finally:
         service.stop_scheduler()
         server.server_close()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Servidor do Hardware Intelligence Studio")
+    parser = argparse.ArgumentParser(description="Servidor do IA-HARD Studio")
     parser.add_argument("--host", default=REPORTER_HOST)
     parser.add_argument("--port", type=int, default=REPORTER_PORT)
     parser.add_argument("--interval", type=int, default=30, help="Intervalo em minutos para relatórios periódicos")
