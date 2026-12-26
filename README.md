@@ -19,7 +19,7 @@
 
 ---
 
-## 2. Arquitetura (2 Programas Independentes)
+## 2. Arquitetura (3 Módulos Integrados)
 
 1. **IA-HARD — Controlador Térmico e de Desempenho (`agent/` + `agent_ui/` — porta `8765`):**
    - `scripts/phase1_diagnostics.py` — Inspeção 100% somente leitura do hardware, sensores e bloqueios.
@@ -36,16 +36,22 @@
 2. **IA-HARD Studio — Painel de Relatórios Separado (`reporter_app/` — porta `8788`):**
    - Programa independente com design gráfico profissional, gauge vetorial de saúde global, radar proativo de **alertas de troca/upgrade de peças**, curva histórica SVG, comparativo Antes vs. Depois e **agendador automático** de relatórios em **HTML imprimível/PDF**, **Markdown** e **JSON** na pasta `reports/`.
 
+3. **Assistente de Voz "Zé" (`ze_assistant/`):**
+   - Assistente de voz acoplado ao núcleo IA-HARD, otimizado para Windows 11 com 8 GB de RAM (sem PyAudio, usando `sounddevice`, `numpy`, `edge-tts`, `miniaudio`, `httpx` e `python-dotenv`).
+   - `ze_assistant/main.py` — Ponto de entrada com modos *Wake Word* (`"Zé"` / `"Ei Zé"`), *Push-to-Talk* (`--ptt`), terminal em texto (`--text`) e controle ativo (`--live`).
+   - `ze_assistant/voice_io.py`, `ze_assistant/brain.py`, `ze_assistant/tools.py` & `ze_assistant/config.py` — Captura VAD e STT via Groq Whisper (`whisper-large-v3-turbo`), roteamento híbrido local + LLM (Gemini `gemini-2.5-flash` / Groq `llama-3.3-70b-versatile`) com cota diária, TTS em PT-BR (`edge-tts`) e consulta segura ao Vault do Obsidian.
+
 ---
 
 ## 3. Guia Rápido de Uso & Permissões
 
 ### Pré-requisitos
 - Python 3.10+ (executado via `py` no Windows).
-- Instale a única dependência externa de criptografia:
+- Instale as dependências do núcleo IA-HARD e do assistente de voz "Zé":
   ```powershell
   py -m pip install -r requirements.txt
   ```
+- Para usar o assistente de voz "Zé", copie `.env.example` para `.env` na raiz do projeto e preencha suas chaves (`GEMINI_API_KEY`, `GROQ_API_KEY` e `OBSIDIAN_VAULT_PATH`).
 
 ### Passo 1 — Testar em Modo Simulação (Dry-Run) Primeiro (Sem Admin)
 1. Execute **`scripts/launch_agent.bat`** (ou `py -m agent.web_server`).
@@ -59,12 +65,16 @@
 - Para desfazer tudo instantaneamente, clique em **Restaurar Padrão de Fábrica**.
 
 ### Passo 3 — Abrir o Programa Separado de Relatórios Constantes
-- Execute **`scripts/launch_reporter.bat`** (ou `py -m reporter_app.reporter_server --interval 30`).
+- Execute `py -m reporter_app.reporter_server --interval 30`.
 - Acesse `http://127.0.0.1:8788`.
 - Relatórios completos em HTML (pronto para imprimir/PDF), Markdown e JSON são gerados automaticamente na pasta `reports/` e ficam listados no histórico do painel.
 
 ### Passo 4 — CLI Interativa Ultraleve (Opcional)
 - Execute **`scripts/launch_cli.bat`** ou `py -m agent.cli` (ou `py -m agent.cli --once` para snapshot único).
+
+### Passo 5 — Assistente de Voz "Zé"
+- Execute **`scripts/launch_ze_admin.bat`** (como Administrador) ou `py -m ze_assistant.main`.
+- Opções úteis: `--text` (modo texto sem microfone), `--ptt` (*Push-to-Talk*), `--live` (fora do modo *Dry-Run*), `--no-tts` e `--no-agent-loop`.
 
 ---
 

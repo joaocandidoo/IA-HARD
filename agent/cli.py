@@ -98,3 +98,4 @@ if __name__ == "__main__":
         print_status(IAHardAgent(dry_run=not args.live, auto_mode=True))
     else:
         interactive_cli(dry_run=not args.live)
+        

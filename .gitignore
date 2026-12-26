@@ -3,6 +3,8 @@ __pycache__/
 *$py.class
 .venv/
 venv/
+.env
+data/ze_quota.json
 data/*.db
 data/*.db-wal
 data/*.db-shm
