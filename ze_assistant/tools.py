@@ -25,6 +25,7 @@ from agent.config import PROTECTED_PROCESSES
 from agent.win32_native import is_admin, run_command, run_powershell
 
 from .config import ZeConfig
+from .market_tv import MarketTVService
 
 log = logging.getLogger(__name__)
 
@@ -175,6 +176,10 @@ class ZeToolkit:
         self.agent = agent
         self.config = config
         self.confirm_fn = confirm_fn
+        self.market = MarketTVService()
+
+    def close(self) -> None:
+        self.market.close()
 
     def _confirm_destructive(self, action_type: str, summary: str, cmd_preview: str = "") -> tuple[bool, str]:
         approved, heard = self.confirm_fn(summary)
@@ -912,6 +917,18 @@ class ZeToolkit:
         return {"ok": True, "note": rel.as_posix(), "mode": mode_norm}
 
     # ------------------------------------------------------------------
+    # 6. Mercado Financeiro Local (TradingView + fallback yfinance — 0 LLM)
+    # ------------------------------------------------------------------
+    def get_market_summary(self) -> dict[str, Any]:
+        return self.market.get_market_summary()
+
+    def get_top_b3_stock(self) -> dict[str, Any]:
+        return self.market.get_top_b3_stock()
+
+    def get_stock_analysis(self, ticker: str) -> dict[str, Any]:
+        return self.market.get_stock_analysis(ticker)
+
+    # ------------------------------------------------------------------
     # Dispatcher & Declarações JSON Schema (Gemini + Groq Function Calling)
     # ------------------------------------------------------------------
     def execute(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -948,6 +965,9 @@ class ZeToolkit:
             "obsidian_write_note": lambda: self.obsidian_write_note(
                 str(params.get("note", "")), str(params.get("content", "")), str(params.get("mode", "append"))
             ),
+            "get_market_summary": lambda: self.get_market_summary(),
+            "get_top_b3_stock": lambda: self.get_top_b3_stock(),
+            "get_stock_analysis": lambda: self.get_stock_analysis(str(params.get("ticker", ""))),
         }
         fn = dispatch.get(name)
         if fn is None:
@@ -1191,6 +1211,27 @@ class ZeToolkit:
                         "mode": {"type": "string", "enum": ["append", "create", "overwrite"]},
                     },
                     "required": ["note", "content"],
+                },
+            },
+            {
+                "name": "get_market_summary",
+                "description": "Obtém o resumo atual do mercado financeiro (Ibovespa, Dólar USD/BRL e S&P 500) via TradingView sem custo de API.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "get_top_b3_stock",
+                "description": "Consulta o scanner da B3 no TradingView para encontrar a ação com maior alta percentual do dia e liquidez relevante.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "get_stock_analysis",
+                "description": "Busca cotação atual, variação do dia e recomendação técnica diária do TradingView para uma ação da B3.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "ticker": {"type": "string", "description": "Código da ação na B3, ex: PETR4, VALE3, ITUB4, TAEE11."}
+                    },
+                    "required": ["ticker"],
                 },
             },
         ]

@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from .config import ZeConfig
+from .market_tv import parse_market_intent
 from .tools import ZeToolkit
 
 log = logging.getLogger(__name__)
@@ -162,7 +163,7 @@ class ZeBrain:
             return BrainReply(
                 text=(
                     f"Trava diária atingida: já usei {q['used']} de {q['limit']} chamadas de IA hoje. "
-                    "Os comandos rápidos locais como status, liberar RAM, esfriar CPU e abrir apps continuam funcionando normalmente."
+                    "Os comandos rápidos locais como mercado financeiro, status, liberar RAM, esfriar CPU e abrir apps continuam funcionando normalmente."
                 ),
                 route="quota_blocked",
             )
@@ -202,6 +203,20 @@ class ZeBrain:
                 ),
                 route="local",
             )
+
+        # Mercado financeiro via TradingView (0 LLM — Nível 1 local)
+        market_intent = parse_market_intent(raw_text)
+        if market_intent is not None:
+            intent_kind, intent_arg = market_intent
+            if intent_kind == "summary":
+                res = self.toolkit.get_market_summary()
+                return BrainReply(text=res["spoken_text"], route="local")
+            if intent_kind == "top_b3":
+                res = self.toolkit.get_top_b3_stock()
+                return BrainReply(text=res["spoken_text"], route="local")
+            if intent_kind == "stock":
+                res = self.toolkit.get_stock_analysis(intent_arg or "")
+                return BrainReply(text=res["spoken_text"], route="local")
 
         # Liberar RAM
         if re.search(r"\b(libera|liberar|limpa|limpar|otimiza|otimizar|alivia|aliviar)\b.*\b(ram|memoria)\b", n):
@@ -505,3 +520,5 @@ class ZeBrain:
 
     def close(self) -> None:
         self._client.close()
+        if hasattr(self.toolkit, "close"):
+            self.toolkit.close()

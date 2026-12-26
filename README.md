@@ -40,6 +40,7 @@
    - Assistente de voz acoplado ao núcleo IA-HARD, otimizado para Windows 11 com 8 GB de RAM (sem PyAudio, usando `sounddevice`, `numpy`, `edge-tts`, `miniaudio`, `httpx` e `python-dotenv`).
    - `ze_assistant/main.py` — Ponto de entrada com modos *Wake Word* (`"Zé"` / `"Ei Zé"`), *Push-to-Talk* (`--ptt`), terminal em texto (`--text`) e controle ativo (`--live`).
    - `ze_assistant/voice_io.py`, `ze_assistant/brain.py`, `ze_assistant/tools.py` & `ze_assistant/config.py` — Captura VAD e STT via Groq Whisper (`whisper-large-v3-turbo`), roteamento híbrido local + LLM (Gemini `gemini-2.5-flash` / Groq `llama-3.3-70b-versatile`) com cota diária, TTS em PT-BR (`edge-tts`) e consulta segura ao Vault do Obsidian.
+   - `ze_assistant/market_tv.py` — Módulo de **mercado financeiro 100% no Nível 1 local (ZERO gasto de tokens de LLM)** integrado aos dados públicos do TradingView (`scanner.tradingview.com` + `tradingview-ta`, com fallback sob demanda via `yfinance`), respondendo com templates naturais prontos para `edge-tts`: resumo do mercado (Ibovespa, Dólar e S&P 500), maior alta líquida da B3 no dia e cotação + recomendação técnica de qualquer ação da B3.
 
 ---
 

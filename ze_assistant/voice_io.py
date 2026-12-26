@@ -36,7 +36,9 @@ _STT_PROMPT_HINT = (
     "Ei Zé, Zé, IA-HARD, Candivest, Candinvest, iniciar Candivest, liberar RAM, esfriar CPU, status, Obsidian, abrir, fechar, "
     "confirmar, cancelar, troca a música, próxima música, pula essa, música anterior, "
     "pausa a música, continua a música, aumenta o volume, abaixa o volume, mutar, mudo, "
-    "minimiza tudo, troca de janela, bloqueia a tela, Chrome, Spotify, YouTube."
+    "minimiza tudo, troca de janela, bloqueia a tela, Chrome, Spotify, YouTube, "
+    "mercado financeiro, bolsa, resumo do mercado, Ibovespa, dólar, melhor ação do dia, maior alta da bolsa, "
+    "cotação, análise, TradingView, PETR4, VALE3, ITUB4, BBAS3, WEGE3, TAEE11."
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|\n+")
 
