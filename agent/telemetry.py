@@ -15,6 +15,7 @@ from .config import (
     DATA_DIR,
     DEEP_POLL_INTERVAL_SEC,
     DIAGNOSTICS_PATH,
+    PROTECTED_PROCESSES,
 )
 from .storage import utc_now_iso
 from .win32_native import (
@@ -103,18 +104,29 @@ try {
 
 try {
     $logicalCpus = [Environment]::ProcessorCount
+    $gpMap = @{}
+    Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
+        $gpMap[[int]$_.Id] = $_
+    }
     $procs = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction Stop |
-        Where-Object { $_.IDProcess -gt 4 -and $_.Name -notin @("_Total", "Idle") } |
+        Where-Object { $_.IDProcess -gt 4 -and $_.Name -notin @("_Total", "Idle", "Memory Compression", "Registry", "System") } |
         ForEach-Object {
+            $pidVal = [int]$_.IDProcess
+            $gp = $gpMap[$pidVal]
+            $resp = if ($null -ne $gp -and $null -ne $gp.Responding) { [bool]$gp.Responding } else { $true }
+            $wTitle = if ($null -ne $gp -and $gp.MainWindowTitle) { [string]$gp.MainWindowTitle } else { "" }
+            if ($wTitle.Length -gt 64) { $wTitle = $wTitle.Substring(0, 64) }
             [PSCustomObject]@{
-                pid = [int]$_.IDProcess
+                pid = $pidVal
                 name = ($_.Name -replace "#\d+$", "") + ".exe"
                 cpu_pct = [math]::Round([double]$_.PercentProcessorTime / $logicalCpus, 1)
                 ram_mb = [math]::Round([double]$_.WorkingSetPrivate / 1MB, 1)
+                responding = $resp
+                window_title = $wTitle
             }
         } |
         Sort-Object -Property @{Expression="cpu_pct"; Descending=$true}, @{Expression="ram_mb"; Descending=$true} |
-        Select-Object -First 10)
+        Select-Object -First 12)
     $out.top_processes = $procs
 } catch { $out.top_processes = @() }
 
@@ -253,6 +265,28 @@ class TelemetryCollector:
         load_factor = max(0.0, min(1.0, (cpu_pct / 100.0) * (cpu_perf_pct / 100.0)))
         est_power_w = round(4.5 + (load_factor * 38.5) + (gpu_pct / 100.0 * 7.0), 1)
 
+        disk_total_gb = self._cached_deep.get("disk_total_gb")
+        disk_free_gb = self._cached_deep.get("disk_free_gb")
+        disk_used_gb: float | None = None
+        disk_used_pct: float | None = None
+        if disk_total_gb is not None and disk_free_gb is not None and float(disk_total_gb) > 0:
+            disk_used_gb = round(max(0.0, float(disk_total_gb) - float(disk_free_gb)), 1)
+            disk_used_pct = round((disk_used_gb / float(disk_total_gb)) * 100.0, 1)
+
+        raw_procs = self._cached_deep.get("top_processes") or []
+        enriched_procs: list[dict[str, Any]] = []
+        for p in raw_procs:
+            if not isinstance(p, dict):
+                continue
+            pname = str(p.get("name") or "")
+            enriched_procs.append(
+                {
+                    **p,
+                    "responding": bool(p.get("responding", True)),
+                    "is_protected": pname.lower() in PROTECTED_PROCESSES or int(p.get("pid") or 0) <= 4,
+                }
+            )
+
         return {
             "ts": utc_now_iso(),
             "is_admin": self._is_admin,
@@ -275,8 +309,10 @@ class TelemetryCollector:
             "disk_pct": float(self._cached_deep.get("disk_pct") or 0.0),
             "disk_rw_mbps": float(self._cached_deep.get("disk_rw_mbps") or 0.0),
             "disk_queue": int(self._cached_deep.get("disk_queue") or 0),
-            "disk_free_gb": self._cached_deep.get("disk_free_gb"),
-            "disk_total_gb": self._cached_deep.get("disk_total_gb"),
+            "disk_free_gb": disk_free_gb,
+            "disk_total_gb": disk_total_gb,
+            "disk_used_gb": disk_used_gb,
+            "disk_used_pct": disk_used_pct,
             "fan_rpm": self._cached_deep.get("fan_rpm"),
             "lenovo_fan_mode": self._cached_deep.get("lenovo_fan_mode"),
             "lenovo_cooling_on": self._cached_deep.get("lenovo_cooling_on"),
@@ -290,5 +326,5 @@ class TelemetryCollector:
             "fg_category": classify_foreground_process(fg["process_name"]),
             "active_profile": active_profile,
             "failsafe_active": failsafe_active,
-            "top_processes": self._cached_deep.get("top_processes") or [],
+            "top_processes": enriched_procs,
         }

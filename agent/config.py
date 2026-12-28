@@ -69,6 +69,8 @@ PROTECTED_PROCESSES = frozenset(
         "explorer.exe",
         "fontdrvhost.exe",
         "memory compression",
+        "memory compression.exe",
+        "registry.exe",
         "msmpeng.exe",
         "securityhealthservice.exe",
         "audiodg.exe",
@@ -81,7 +83,9 @@ PROTECTED_PROCESSES = frozenset(
         "searchindexer.exe",
         "runtimebroker.exe",
         "python.exe",
+        "pythonw.exe",
         "py.exe",
+        "wscript.exe",
     }
 )
 

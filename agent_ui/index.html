@@ -3,148 +3,541 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>IA-HARD — Controlador Térmico e de Desempenho</title>
+  <title>IA-HARD — Painel Inteligente de Desempenho e Hardware</title>
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-<div class="container">
-  <header>
-    <div class="brand">
-      <h1>IA-HARD <span id="badge-mode" class="pill warn">SIMULAÇÃO</span></h1>
-      <div class="sub" id="hw-subtitle">Carregando especificações do hardware...</div>
+<div class="ambient-glow" aria-hidden="true"></div>
+
+<div class="app-shell" id="app-shell">
+  <!-- Cabeçalho Principal Enxuto -->
+  <header class="topbar">
+    <div class="brand-block">
+      <div class="brand-logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M13 2L3 14h8l-1 8 10-12h-8l1-8z" stroke-linejoin="round" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title-row">
+          <h1>IA-HARD</h1>
+          <button id="badge-mode" class="status-chip warn clickable" onclick="toggleDryRun()" title="Clique para alternar entre Simulação e Modo Ativo">
+            Simulação
+          </button>
+          <span id="badge-failsafe" class="status-chip ok">Proteção 85 °C: OK</span>
+        </div>
+        <div class="hw-subtitle" id="hw-subtitle">Detectando especificações do computador...</div>
+      </div>
     </div>
-    <div class="pill-row">
-      <span id="badge-admin" class="pill warn">Usuário Padrão</span>
-      <span id="badge-failsafe" class="pill ok">Failsafe 85 °C: OK</span>
-      <span id="badge-power" class="pill info">Tomada AC</span>
-      <a class="btn-link" href="http://127.0.0.1:8788" target="_blank">Abrir IA-HARD Studio &rarr;</a>
-      <a class="btn-link danger-btn" href="/logout">Sair (admin)</a>
+
+    <div class="topbar-right">
+      <span id="badge-power" class="status-chip neutral">Energia AC</span>
+      <span id="badge-admin" class="status-chip neutral">Padrão</span>
+      <a class="ghost-link" href="http://127.0.0.1:8788" target="_blank" rel="noopener" title="Abrir relatórios detalhados no IA-HARD Studio">
+        Studio
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7">
+          <path d="M5 11L11 5M11 5H6.2M11 5V9.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </a>
+      <button id="btn-ze-toggle" class="ze-trigger-btn" onclick="toggleZeChat()" aria-expanded="false">
+        <span class="ze-live-dot"></span>
+        <span>Zé Assistente</span>
+        <kbd>Ctrl+K</kbd>
+      </button>
+      <a class="ghost-link subtle-danger" href="/logout" title="Encerrar sessão">Sair</a>
     </div>
   </header>
 
-  <div id="ai-banner" class="banner">
-    <div>
-      <div class="kpi-label">Decisão do Motor IA-HARD em Tempo Real</div>
-      <div id="ai-reasoning" class="ai-reasoning">Carregando telemetria...</div>
-    </div>
-    <div class="btn-group">
-      <button class="ok-btn" onclick="optimizeRamNow()">Otimizar RAM Agora</button>
-      <button id="btn-dryrun" onclick="toggleDryRun()">Alternar Simulação / Ativo</button>
-      <button class="danger-btn" onclick="factoryReset()">Restaurar Padrão de Fábrica</button>
-    </div>
-  </div>
+  <!-- Navegação em 4 Abas com Revelação Progressiva -->
+  <nav class="tabs-bar" role="tablist" aria-label="Visões do painel IA-HARD">
+    <button class="tab-btn active" role="tab" aria-selected="true" data-tab="inicio" onclick="switchTab('inicio')">
+      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+        <rect x="2.5" y="2.5" width="6.2" height="6.2" rx="1.5"/>
+        <rect x="11.3" y="2.5" width="6.2" height="6.2" rx="1.5"/>
+        <rect x="2.5" y="11.3" width="6.2" height="6.2" rx="1.5"/>
+        <rect x="11.3" y="11.3" width="6.2" height="6.2" rx="1.5"/>
+      </svg>
+      <span>Início</span>
+    </button>
 
-  <div class="grid-kpi">
-    <div class="card">
-      <div class="kpi-label">Temperatura Térmica</div>
-      <div class="kpi-val" id="kpi-temp">-- °C</div>
-      <div class="kpi-meta" id="kpi-temp-src">Sensor ACPI</div>
-      <div class="bar"><span id="bar-temp" class="bar-fill-ok"></span></div>
-    </div>
-    <div class="card">
-      <div class="kpi-label">CPU &amp; Turbo Boost</div>
-      <div class="kpi-val" id="kpi-cpu">-- %</div>
-      <div class="kpi-meta" id="kpi-cpu-meta">-- MHz • ~-- W est.</div>
-      <div class="bar"><span id="bar-cpu" class="bar-fill-cpu"></span></div>
-    </div>
-    <div class="card">
-      <div class="kpi-label">Memória RAM</div>
-      <div class="kpi-val" id="kpi-ram">-- %</div>
-      <div class="kpi-meta" id="kpi-ram-meta">Livres: -- MB | Commit: -- GB</div>
-      <div class="bar"><span id="bar-ram" class="bar-fill-ram"></span></div>
-    </div>
-    <div class="card">
-      <div class="kpi-label">GPU &amp; Disco</div>
-      <div class="kpi-val" id="kpi-gpu">-- %</div>
-      <div class="kpi-meta" id="kpi-disk-meta">Disco: --% • Livre: -- GB</div>
-      <div class="bar"><span id="bar-gpu" class="bar-fill-gpu"></span></div>
-    </div>
-    <div class="card">
-      <div class="kpi-label">Saúde Geral do Hardware</div>
-      <div class="kpi-val" id="kpi-health">-- /100</div>
-      <div class="kpi-meta" id="kpi-bat-meta">Bateria: --% • Saúde: --%</div>
-      <div class="bar"><span id="bar-health" class="bar-fill-ok"></span></div>
-    </div>
-  </div>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="desempenho" onclick="switchTab('desempenho')">
+      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+        <path d="M2.5 14.5l4.2-4.5 3.4 2.8 7.4-8.3" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>Desempenho &amp; Processos</span>
+      <span id="tab-badge-perf" class="tab-counter hidden">0</span>
+    </button>
 
-  <div class="grid-main">
-    <div class="card">
-      <h2>
-        <span>Perfis Dinâmicos &amp; Fluxo Ideal</span>
-        <span id="fg-pill" class="pill info">App em foco: --</span>
-      </h2>
-      <div class="btn-group mb-md">
-        <button id="btn-auto" onclick="setAutoMode(true)">IA-HARD Adaptativa (Auto)</button>
-        <button id="btn-quiet" onclick="setProfile('quiet')">Frio / Silencioso</button>
-        <button id="btn-balanced" onclick="setProfile('balanced')">Equilibrado (Fluxo Ideal)</button>
-        <button id="btn-performance" onclick="setProfile('performance')">Desempenho Máximo</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="saude" onclick="switchTab('saude')">
+      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+        <path d="M10 17.2s-6.5-3.9-6.5-9A3.7 3.7 0 0110 5.8a3.7 3.7 0 016.5 2.4c0 5.1-6.5 9-6.5 9z" stroke-linejoin="round"/>
+      </svg>
+      <span>Saúde &amp; Hardware</span>
+      <span id="tab-badge-health" class="tab-counter hidden">0</span>
+    </button>
+
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="avancado" onclick="switchTab('avancado')">
+      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+        <path d="M10 2.5l6 2.5v4.6c0 4.1-2.6 6.8-6 8-3.4-1.2-6-3.9-6-8V5l6-2.5z" stroke-linejoin="round"/>
+      </svg>
+      <span>Avançado</span>
+    </button>
+  </nav>
+
+  <!-- ================================================================== -->
+  <!-- ABA 1: INÍCIO (TELA PRINCIPAL — ULTRA LIMPA)                       -->
+  <!-- ================================================================== -->
+  <main id="view-inicio" class="tab-view active" role="tabpanel">
+    <!-- Banner condicional: aparece APENAS se houver alerta crítico, failsafe ou aprovação pendente -->
+    <div id="home-critical-alert" class="critical-strip hidden" onclick="handleCriticalBannerClick()" role="button" tabindex="0">
+      <div class="critical-strip-left">
+        <span class="critical-dot"></span>
+        <div>
+          <strong id="home-critical-title">Atenção necessária</strong>
+          <span id="home-critical-desc" class="critical-desc"></span>
+        </div>
       </div>
-      <div class="chart-box">
-        <svg id="trend-svg" viewBox="0 0 600 170" preserveAspectRatio="none"></svg>
+      <span class="critical-cta">Ver diagnóstico &rarr;</span>
+    </div>
+
+    <!-- 5 Cards Principais (Clicáveis para Revelação Progressiva) -->
+    <section class="kpi-grid" aria-label="Indicadores principais">
+      <article class="kpi-card interactive-card" onclick="navigateToSection('desempenho', 'section-chart')" tabindex="0" role="button">
+        <div class="kpi-top">
+          <span class="kpi-label">Temperatura</span>
+          <span class="kpi-drill">Gráfico &rarr;</span>
+        </div>
+        <div class="kpi-value" id="kpi-temp">-- °C</div>
+        <div class="kpi-meta" id="kpi-temp-src">Sensor térmico</div>
+        <div class="progress-track"><span id="bar-temp" class="progress-fill emerald"></span></div>
+      </article>
+
+      <article class="kpi-card interactive-card" onclick="navigateToSection('desempenho', 'section-processes')" tabindex="0" role="button">
+        <div class="kpi-top">
+          <span class="kpi-label">Processador (CPU)</span>
+          <span class="kpi-drill">Processos &rarr;</span>
+        </div>
+        <div class="kpi-value" id="kpi-cpu">-- %</div>
+        <div class="kpi-meta" id="kpi-cpu-meta">-- MHz • ~-- W</div>
+        <div class="progress-track"><span id="bar-cpu" class="progress-fill cyan"></span></div>
+      </article>
+
+      <article class="kpi-card interactive-card" onclick="navigateToSection('desempenho', 'section-processes', 'ram')" tabindex="0" role="button">
+        <div class="kpi-top">
+          <span class="kpi-label">Memória RAM</span>
+          <span class="kpi-drill">Uso por app &rarr;</span>
+        </div>
+        <div class="kpi-value" id="kpi-ram">-- %</div>
+        <div class="kpi-meta" id="kpi-ram-meta">Livres: -- MB</div>
+        <div class="progress-track"><span id="bar-ram" class="progress-fill amber"></span></div>
+      </article>
+
+      <article class="kpi-card interactive-card" onclick="navigateToSection('saude', 'section-health-grid')" tabindex="0" role="button">
+        <div class="kpi-top">
+          <span class="kpi-label">Disco &amp; I/O</span>
+          <span class="kpi-drill">Armazenamento &rarr;</span>
+        </div>
+        <div class="kpi-value" id="kpi-disk">-- %</div>
+        <div class="kpi-meta" id="kpi-disk-meta">-- GB livres • 0 MB/s</div>
+        <div class="progress-track"><span id="bar-disk" class="progress-fill indigo"></span></div>
+      </article>
+
+      <article class="kpi-card interactive-card" onclick="navigateToSection('saude', 'section-alerts')" tabindex="0" role="button">
+        <div class="kpi-top">
+          <span class="kpi-label">Saúde Geral</span>
+          <span class="kpi-drill">Peças &rarr;</span>
+        </div>
+        <div class="kpi-value" id="kpi-health">--<small>/100</small></div>
+        <div class="kpi-meta" id="kpi-bat-meta">Avaliando bateria e componentes</div>
+        <div class="progress-track"><span id="bar-health" class="progress-fill emerald"></span></div>
+      </article>
+    </section>
+
+    <!-- Seletor Rápido de Perfil -->
+    <section class="surface-card profile-section">
+      <div class="section-head">
+        <div>
+          <h2>Perfil de Operação</h2>
+          <p id="ai-reasoning" class="section-sub">Sincronizando telemetria do motor adaptativo...</p>
+        </div>
+        <span id="fg-pill" class="status-chip info-subtle">Em foco: --</span>
       </div>
-      <div class="row-between mt-sm muted">
-        <span><span class="legend-rose">■</span> Temperatura (°C) &nbsp; <span class="legend-cyan">■</span> CPU (%) &nbsp; <span class="legend-amber">■</span> RAM (%)</span>
-        <span id="profile-limits">Limites: AC --% / Bateria --%</span>
+
+      <div class="profile-grid" role="group" aria-label="Perfis térmicos">
+        <button id="btn-auto" class="profile-tile active" onclick="setAutoMode(true)">
+          <div class="profile-tile-top">
+            <span class="profile-name">Adaptativo</span>
+            <span class="profile-tag">Auto IA</span>
+          </div>
+          <span class="profile-desc">Ajusta sozinho conforme o app em uso e a temperatura</span>
+        </button>
+
+        <button id="btn-quiet" class="profile-tile" onclick="setProfile('quiet')">
+          <div class="profile-tile-top">
+            <span class="profile-name">Frio</span>
+            <span class="profile-tag">Silencioso</span>
+          </div>
+          <span class="profile-desc">Prioriza baixa temperatura, silêncio e bateria</span>
+        </button>
+
+        <button id="btn-balanced" class="profile-tile" onclick="setProfile('balanced')">
+          <div class="profile-tile-top">
+            <span class="profile-name">Equilibrado</span>
+            <span class="profile-tag">Fluxo Ideal</span>
+          </div>
+          <span class="profile-desc">Fluidez no dia a dia sem aquecer à toa</span>
+        </button>
+
+        <button id="btn-performance" class="profile-tile" onclick="setProfile('performance')">
+          <div class="profile-tile-top">
+            <span class="profile-name">Desempenho</span>
+            <span class="profile-tag">Máximo</span>
+          </div>
+          <span class="profile-desc">Potência total para tarefas pesadas (teto 85 °C)</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Barra de Ações Rápidas de 1 Clique -->
+    <section class="surface-card quick-actions-section">
+      <div class="section-head compact">
+        <div>
+          <h2>Ações Rápidas de 1 Clique</h2>
+          <p class="section-sub">Manutenção imediata sem fechar seus aplicativos abertos</p>
+        </div>
+      </div>
+
+      <div class="quick-actions-grid">
+        <button class="action-tile primary-tint" onclick="optimizeRamNow(this)">
+          <span class="action-icon emerald-tint">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+              <rect x="2.5" y="5.5" width="15" height="9" rx="1.8"/>
+              <path d="M6 9v2M10 9v2M14 9v2M5.5 14.5v2M14.5 14.5v2" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <div class="action-copy">
+            <strong>Otimizar RAM Agora</strong>
+            <span>Compacta memória ociosa</span>
+          </div>
+        </button>
+
+        <button class="action-tile" onclick="cleanTempNow(this)">
+          <span class="action-icon cyan-tint">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M3.5 5.5h13M8 5.5V4a1 1 0 011-1h2a1 1 0 011 1v1.5M5.5 5.5l.8 10.2a1.5 1.5 0 001.5 1.3h4.4a1.5 1.5 0 001.5-1.3l.8-10.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <div class="action-copy">
+            <strong>Limpar Temporários</strong>
+            <span>Esvazia %TEMP% com segurança</span>
+          </div>
+        </button>
+
+        <button class="action-tile" onclick="restartExplorerNow(this)">
+          <span class="action-icon amber-tint">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M16.2 10a6.2 6.2 0 11-1.8-4.4M16.5 3.5v3.2h-3.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <div class="action-copy">
+            <strong>Reiniciar Explorer</strong>
+            <span>Destrava barra e janelas</span>
+          </div>
+        </button>
+
+        <button class="action-tile" onclick="flushDnsNow(this)">
+          <span class="action-icon indigo-tint">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+              <circle cx="10" cy="10" r="7"/>
+              <path d="M3.2 10h13.6M10 3c1.9 2 2.9 4.4 2.9 7s-1 5-2.9 7c-1.9-2-2.9-4.4-2.9-7s1-5 2.9-7z"/>
+            </svg>
+          </span>
+          <div class="action-copy">
+            <strong>Resetar Rede (DNS)</strong>
+            <span>Limpa cache ipconfig /flushdns</span>
+          </div>
+        </button>
+
+        <button class="action-tile" onclick="openVillainsView()">
+          <span class="action-icon rose-tint">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M10 3.2l6.8 12.1a1 1 0 01-.87 1.5H4.07a1 1 0 01-.87-1.5L10 3.2z" stroke-linejoin="round"/>
+              <path d="M10 8v3.6M10 14.2h.01" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <div class="action-copy">
+            <strong>Ver Vilões (Processos)</strong>
+            <span>Inspecionar e fechar travamentos</span>
+          </div>
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <!-- ================================================================== -->
+  <!-- ABA 2: DESEMPENHO & PROCESSOS                                      -->
+  <!-- ================================================================== -->
+  <section id="view-desempenho" class="tab-view" role="tabpanel">
+    <div class="surface-card" id="section-chart">
+      <div class="section-head">
+        <div>
+          <h2>Histórico em Tempo Real</h2>
+          <p id="profile-limits" class="section-sub">Perfil ativo: --</p>
+        </div>
+        <div class="head-actions">
+          <div class="chart-legend">
+            <span><i class="dot rose"></i> Temperatura (°C)</span>
+            <span><i class="dot cyan"></i> CPU (%)</span>
+            <span><i class="dot amber"></i> RAM (%)</span>
+          </div>
+          <button class="btn-subtle" onclick="forceRefresh()">Atualizar</button>
+        </div>
+      </div>
+      <div class="chart-container">
+        <svg id="trend-svg" viewBox="0 0 720 190" preserveAspectRatio="none"></svg>
       </div>
     </div>
 
-    <div class="card">
-      <h2>
-        <span>Alertas de Limite &amp; Troca de Peças</span>
-        <button onclick="forceRefresh()" class="btn-sm">Atualizar</button>
-      </h2>
-      <div id="alerts-box"><div class="muted">Avaliando componentes...</div></div>
+    <div class="two-col-layout mt-lg">
+      <!-- Processos Ativos & Vilões de Calor -->
+      <div class="surface-card" id="section-processes">
+        <div class="section-head">
+          <div>
+            <h2>Processos Ativos &amp; Vilões de Calor</h2>
+            <p class="section-sub">Feche aplicativos travados ou que estejam puxando CPU/RAM excessiva</p>
+          </div>
+          <div class="segmented-mini">
+            <button id="sort-cpu-btn" class="active" onclick="setProcessSort('cpu')">Por CPU</button>
+            <button id="sort-ram-btn" onclick="setProcessSort('ram')">Por RAM</button>
+          </div>
+        </div>
 
-      <h2 class="mt-md">Diagnóstico Assistido de Undervolt</h2>
-      <div id="undervolt-box" class="list-item"></div>
-    </div>
-  </div>
-
-  <div class="grid-main">
-    <div class="card">
-      <h2>
-        <span>Aprovação Humana (Human-in-the-Loop)</span>
-        <button onclick="requestUnlockTurbo()" class="btn-sm">Propor Desbloquear Turbo Boost UI</button>
-      </h2>
-      <div id="approvals-box"><div class="muted">Nenhuma ação sensível pendente.</div></div>
-
-      <h2 class="mt-md">Comparativo Antes vs. Depois (Logs)</h2>
-      <div class="btn-group mb-sm">
-        <button onclick="startBench('baseline')">Capturar Baseline (Antes)</button>
-        <button onclick="startBench('optimized')">Capturar Otimizado (Depois)</button>
-        <button class="ok-btn" onclick="finishBench()">Finalizar Captura</button>
+        <div class="table-wrap">
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>Aplicativo / Processo</th>
+                <th>Estado</th>
+                <th class="num-col">CPU</th>
+                <th class="num-col">RAM</th>
+                <th class="act-col">Ação</th>
+              </tr>
+            </thead>
+            <tbody id="proc-tbody">
+              <tr><td colspan="5" class="muted">Carregando lista de processos...</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <div id="bench-box" class="muted">Carregando comparativo...</div>
-    </div>
 
-    <div class="card">
-      <h2>Processos Ativos &amp; Vilões de Calor</h2>
-      <table>
-        <thead><tr><th>Processo</th><th>PID</th><th>CPU %</th><th>RAM MB</th></tr></thead>
-        <tbody id="proc-tbody"></tbody>
-      </table>
-      <h2 class="mt-md">Log Recente do IA-HARD (Simulação &amp; Ações)</h2>
-      <div id="actions-box" class="scroll-actions"></div>
-    </div>
-  </div>
-
-  <div class="card db-card">
-    <h2>
-      <span>Cofre de Banco de Dados Seguro (Criptografia Ponta a Ponta)</span>
-      <span id="db-badge" class="pill ok">AES-256-GCM • Envelope + HMAC</span>
-    </h2>
-    <div class="db-header-row">
-      <div id="db-meta" class="muted">Carregando status criptográfico...</div>
-      <div class="btn-group">
-        <button class="ok-btn" onclick="verifyDbIntegrity()">Verificar Integridade (HMAC/AEAD)</button>
-        <button onclick="backupDb()">Exportar Backup Criptografado (.encvault)</button>
-        <button onclick="rotateDbKey()">Rotacionar Chave DEK</button>
+      <!-- Aprovação Humana (Português Claro) -->
+      <div class="surface-card" id="section-approvals">
+        <div class="section-head">
+          <div>
+            <h2>Aprovação Humana</h2>
+            <p class="section-sub">O IA-HARD pede sua permissão antes de ajustes sensíveis do sistema</p>
+          </div>
+          <button class="btn-subtle" onclick="requestUnlockTurbo()" title="Exibe a opção oculta de Turbo Boost nas configurações de energia do Windows">
+            Desbloquear Turbo no Windows
+          </button>
+        </div>
+        <div id="approvals-box" class="stack-list">
+          <div class="empty-state">Nenhuma ação aguardando sua aprovação no momento.</div>
+        </div>
       </div>
     </div>
-    <div id="db-audit-box" class="db-audit-grid"></div>
-  </div>
+  </section>
+
+  <!-- ================================================================== -->
+  <!-- ABA 3: SAÚDE & HARDWARE                                            -->
+  <!-- ================================================================== -->
+  <section id="view-saude" class="tab-view" role="tabpanel">
+    <div class="surface-card" id="section-alerts">
+      <div class="section-head">
+        <div>
+          <h2>Alertas de Limite &amp; Troca de Peças</h2>
+          <p class="section-sub">Monitoramento contínuo de desgaste de RAM, SSD, bateria e refrigeração</p>
+        </div>
+        <button class="btn-subtle" onclick="forceRefresh()">Reavaliar agora</button>
+      </div>
+      <div id="alerts-box" class="stack-list">
+        <div class="empty-state">Avaliando integridade dos componentes...</div>
+      </div>
+    </div>
+
+    <div class="surface-card mt-lg" id="section-health-grid">
+      <div class="section-head">
+        <div>
+          <h2>Saúde Individual dos Componentes</h2>
+          <p class="section-sub">Notas calculadas a partir do uso real, ciclos e temperaturas medidas</p>
+        </div>
+      </div>
+      <div id="components-grid" class="components-grid"></div>
+    </div>
+
+    <div class="surface-card mt-lg" id="section-undervolt">
+      <div class="section-head">
+        <div>
+          <h2>Diagnóstico de Undervolt &amp; Proteções de Voltagem</h2>
+          <p class="section-sub">Verificação de segurança de fábrica do processador e Windows 11</p>
+        </div>
+      </div>
+      <div id="undervolt-box"></div>
+    </div>
+  </section>
+
+  <!-- ================================================================== -->
+  <!-- ABA 4: AVANÇADO (LOGS & SEGURANÇA)                                 -->
+  <!-- ================================================================== -->
+  <section id="view-avancado" class="tab-view" role="tabpanel">
+    <!-- Controle de Modo & Padrão de Fábrica -->
+    <div class="surface-card">
+      <div class="section-head">
+        <div>
+          <h2>Modo de Execução &amp; Restauração</h2>
+          <p id="mode-explain" class="section-sub">Em modo Simulação, o motor apenas registra o que faria sem alterar o Windows.</p>
+        </div>
+        <div class="btn-row">
+          <button id="btn-dryrun" class="btn-outline" onclick="toggleDryRun()">Alternar Simulação / Ativo</button>
+          <button class="btn-danger-outline" onclick="factoryReset()">Restaurar Padrão de Fábrica</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="two-col-layout mt-lg">
+      <!-- Comparativo Antes vs. Depois -->
+      <div class="surface-card">
+        <div class="section-head">
+          <div>
+            <h2>Comparativo Antes vs. Depois</h2>
+            <p class="section-sub">Meça o ganho real de temperatura e memória entre dois momentos</p>
+          </div>
+        </div>
+        <div class="btn-row mb-md">
+          <button class="btn-subtle" onclick="startBench('baseline')">1. Capturar Antes</button>
+          <button class="btn-subtle" onclick="startBench('optimized')">2. Capturar Depois</button>
+          <button class="btn-ok" onclick="finishBench()">Finalizar Captura</button>
+        </div>
+        <div id="bench-box"></div>
+      </div>
+
+      <!-- Log Recente -->
+      <div class="surface-card">
+        <div class="section-head">
+          <div>
+            <h2>Log Recente de Ações</h2>
+            <p class="section-sub">Histórico das últimas decisões automáticas e manuais</p>
+          </div>
+        </div>
+        <div id="actions-box" class="scroll-list"></div>
+      </div>
+    </div>
+
+    <!-- Cofre de Banco de Dados Seguro (Resumo Simples + Detalhes Técnicos Expansíveis) -->
+    <div class="surface-card mt-lg" id="section-vault">
+      <div class="vault-summary-row">
+        <div class="vault-summary-left">
+          <div class="vault-shield" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9">
+              <path d="M12 3l7 3v5.4c0 4.8-3 8-7 9.6-4-1.6-7-4.8-7-9.6V6l7-3z"/>
+              <path d="M9 12.2l2 2 4-4.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div>
+            <div class="vault-title-line">
+              <h2>Cofre de Dados Local</h2>
+              <span id="db-human-pill" class="status-chip ok">Ativo</span>
+            </div>
+            <p id="db-human-summary" class="section-sub">Cofre Criptografado: Ativo • Carregando registros protegidos...</p>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button class="btn-ok" onclick="verifyDbIntegrity()">Verificar Integridade</button>
+          <button class="btn-subtle" onclick="backupDb()">Exportar Backup</button>
+          <button id="btn-vault-tech" class="btn-subtle" onclick="toggleVaultTech()" aria-expanded="false">
+            Ver detalhes técnicos
+          </button>
+        </div>
+      </div>
+
+      <!-- Bloco técnico recolhido por padrão -->
+      <div id="vault-tech-panel" class="vault-tech-panel hidden">
+        <div class="vault-tech-header">
+          <div id="db-meta" class="mono-meta">Carregando especificações criptográficas...</div>
+          <button class="btn-subtle" onclick="rotateDbKey()">Rotacionar Chave DEK</button>
+        </div>
+        <div id="db-audit-box" class="audit-grid"></div>
+      </div>
+    </div>
+  </section>
 </div>
-<div id="toast" class="toast"></div>
+
+<!-- ================================================================== -->
+<!-- PAINEL LATERAL RETRÁTIL DO ASSISTENTE ZÉ (CHAT + HARDWARE)         -->
+<!-- ================================================================== -->
+<div id="ze-backdrop" class="ze-backdrop hidden" onclick="toggleZeChat(false)"></div>
+
+<aside id="ze-drawer" class="ze-drawer" aria-label="Chat com o Assistente Zé" aria-hidden="true">
+  <div class="ze-header">
+    <div class="ze-title-group">
+      <div class="ze-avatar">Zé</div>
+      <div>
+        <div class="ze-name-row">
+          <strong>Assistente Zé</strong>
+          <span class="ze-online-pill">Controle Total</span>
+        </div>
+        <div id="ze-quota-label" class="ze-sub">Nível 1 Local (0 tokens) + IA</div>
+      </div>
+    </div>
+    <div class="ze-head-btns">
+      <button class="icon-btn" onclick="clearZeChat()" title="Limpar conversa">
+        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7">
+          <path d="M4 6h12M8 6V4.5h4V6m-5.5 0l.7 9.5h5.6l.7-9.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <button class="icon-btn" onclick="toggleZeChat(false)" title="Fechar painel (Esc)">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+          <path d="M5 5l10 10M15 5L5 15" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <div id="ze-messages" class="ze-messages"></div>
+
+  <div class="ze-quick-prompts" aria-label="Comandos sugeridos">
+    <button onclick="sendZeQuick('O PC tá travando')">O PC tá travando</button>
+    <button onclick="sendZeQuick('Qual processo tá puxando mais CPU?')">Quem puxa mais CPU?</button>
+    <button onclick="sendZeQuick('Otimiza a RAM')">Otimiza a RAM</button>
+    <button onclick="sendZeQuick('Limpa os temporários')">Limpa os temporários</button>
+    <button onclick="sendZeQuick('Muda pro modo desempenho')">Modo desempenho</button>
+    <button onclick="sendZeQuick('Como tá a saúde do PC?')">Saúde do PC</button>
+  </div>
+
+  <form class="ze-input-bar" onsubmit="submitZeChat(event)">
+    <input
+      id="ze-input"
+      type="text"
+      placeholder="Peça algo ao Zé (ex: otimiza a RAM, limpa temp...)"
+      autocomplete="off"
+      maxlength="2000"
+    />
+    <button id="ze-send-btn" type="submit" title="Enviar comando">
+      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9">
+        <path d="M3.5 10L16.5 3.5 12.2 16.5 9.4 11.1 3.5 10z" stroke-linejoin="round"/>
+      </svg>
+    </button>
+  </form>
+</aside>
+
+<!-- Botão Flutuante Sempre Acessível quando o chat está recolhido -->
+<button id="ze-fab" class="ze-fab" onclick="toggleZeChat(true)" title="Abrir chat do Assistente Zé (Ctrl+K)">
+  <span class="ze-live-dot"></span>
+  <span>Falar com o Zé</span>
+</button>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

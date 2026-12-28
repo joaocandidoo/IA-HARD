@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import subprocess
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from .config import ALL_CORES_MASK, PCORE_AFFINITY_MASK, PROTECTED_PROCESSES, ThermalProfile
@@ -13,7 +17,10 @@ from .storage import AgentStorage
 from .win32_native import (
     ABOVE_NORMAL_PRIORITY_CLASS,
     NORMAL_PRIORITY_CLASS,
+    _get_process_image_name,
     get_memory_info,
+    list_processes_for_ram_trim,
+    run_command,
     run_powershell,
     set_process_affinity,
     set_process_priority,
@@ -139,33 +146,19 @@ class PerformanceOptimizer:
         return {"ok": True, "simulated": False, "trimmed": trimmed}
 
     def optimize_ram_now(self, fg_pid: int = 0) -> dict[str, Any]:
-        """Executa EmptyWorkingSet sob demanda nos processos elegíveis e retorna ganho real."""
+        """Executa EmptyWorkingSet sob demanda via Win32 nativo (~20ms) e retorna ganho real."""
         before = get_memory_info()
-        ps = (
-            "Get-Process | Where-Object { $_.Id -gt 4 -and $_.WorkingSet64 -ge 25MB } | "
-            "Select-Object Id, ProcessName | ConvertTo-Json -Compress"
-        )
         trimmed_count = 0
         trimmed_apps: set[str] = set()
 
-        ok, stdout, err = run_powershell(ps, timeout=10)
-        if ok and stdout:
-            try:
-                items = json.loads(stdout)
-                if isinstance(items, dict):
-                    items = [items]
-                for it in items:
-                    pid = int(it.get("Id") or 0)
-                    pname = f"{it.get('ProcessName', '')}.exe"
-                    if pid <= 4 or pid == fg_pid or pname.lower() in PROTECTED_PROCESSES:
-                        continue
-                    if trim_process_working_set(pid)[0]:
-                        trimmed_count += 1
-                        trimmed_apps.add(str(it.get("ProcessName") or ""))
-            except (json.JSONDecodeError, ValueError) as exc:
-                log.warning("Falha ao listar processos para otimização de RAM: %s", exc)
-        elif err:
-            log.warning("Erro PowerShell ao listar processos: %s", err)
+        candidates = list_processes_for_ram_trim(min_working_set_bytes=25 * 1024 * 1024)
+        for pid, exe_name in candidates:
+            pname = exe_name if exe_name.lower().endswith(".exe") else f"{exe_name}.exe"
+            if pid <= 4 or pid == fg_pid or pname.lower() in PROTECTED_PROCESSES or exe_name.lower() in PROTECTED_PROCESSES:
+                continue
+            if trim_process_working_set(pid)[0]:
+                trimmed_count += 1
+                trimmed_apps.add(exe_name.removesuffix(".exe").removesuffix(".EXE"))
 
         after = get_memory_info()
         freed_mb = round(max(0.0, after["avail_mb"] - before["avail_mb"]), 1)
@@ -200,3 +193,212 @@ class PerformanceOptimizer:
         if disk_pct >= 80.0 or disk_q >= 4:
             findings.append(f"Disco sob gargalo (uso {disk_pct:.0f}%, fila={disk_q}).")
         return findings
+
+    @staticmethod
+    def _format_bytes(num_bytes: int) -> str:
+        if num_bytes >= 1024 * 1024 * 1024:
+            return f"{num_bytes / (1024 ** 3):.2f} GB".replace(".", ",")
+        if num_bytes >= 1024 * 1024:
+            return f"{num_bytes / (1024 ** 2):.1f} MB".replace(".", ",")
+        if num_bytes >= 1024:
+            return f"{num_bytes / 1024:.0f} KB"
+        return f"{num_bytes} B"
+
+    def clean_temp_files(self) -> dict[str, Any]:
+        """Limpa arquivos temporários ociosos em %TEMP%, preservando arquivos bloqueados/em uso."""
+        temp_root = Path(os.environ.get("TEMP") or tempfile.gettempdir()).resolve()
+        if not temp_root.exists() or not temp_root.is_dir():
+            return {"ok": False, "error": "Pasta %TEMP% não encontrada."}
+
+        skip_prefixes = ("ia_hard", "ze_", "antigravity", ".system_generated")
+        freed_bytes = 0
+        deleted_files = 0
+        deleted_dirs = 0
+        skipped_locked = 0
+
+        def _clean_dir(folder: Path, is_root: bool = False) -> None:
+            nonlocal freed_bytes, deleted_files, deleted_dirs, skipped_locked
+            try:
+                entries = list(os.scandir(folder))
+            except OSError:
+                return
+
+            for entry in entries:
+                low_name = entry.name.lower()
+                if is_root and low_name.startswith(skip_prefixes):
+                    continue
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_file(follow_symlinks=False):
+                        try:
+                            fsize = entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            fsize = 0
+                        try:
+                            os.unlink(entry.path)
+                            freed_bytes += fsize
+                            deleted_files += 1
+                        except OSError:
+                            skipped_locked += 1
+                    elif entry.is_dir(follow_symlinks=False):
+                        sub_path = Path(entry.path)
+                        _clean_dir(sub_path, is_root=False)
+                        try:
+                            os.rmdir(entry.path)
+                            deleted_dirs += 1
+                        except OSError:
+                            pass
+                except OSError:
+                    skipped_locked += 1
+
+        _clean_dir(temp_root, is_root=True)
+        freed_mb = round(freed_bytes / (1024 * 1024), 2)
+        freed_label = self._format_bytes(freed_bytes)
+        msg = (
+            f"Temporários limpos: {freed_label} liberados ({deleted_files} arquivos removidos"
+            + (f", {skipped_locked} em uso mantidos)." if skipped_locked else ").")
+        )
+        self.storage.log_action(
+            "live",
+            "maintenance",
+            "Limpeza de Temporários (%TEMP%)",
+            "applied",
+            msg,
+            f"clean {temp_root}",
+            after_value=f"+{freed_label} livres",
+        )
+        return {
+            "ok": True,
+            "freed_bytes": freed_bytes,
+            "freed_mb": freed_mb,
+            "freed_label": freed_label,
+            "deleted_files": deleted_files,
+            "deleted_dirs": deleted_dirs,
+            "skipped_locked": skipped_locked,
+            "temp_dir": str(temp_root),
+            "message": msg,
+        }
+
+    def restart_explorer(self) -> dict[str, Any]:
+        """Reinicia o Windows Explorer (explorer.exe) para destravar barra de tarefas e janelas."""
+        run_command(["taskkill", "/F", "/IM", "explorer.exe"], timeout=8)
+        time.sleep(0.5)
+        try:
+            creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+            subprocess.Popen(
+                ["explorer.exe"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+        except OSError as exc:
+            return {"ok": False, "error": f"Falha ao reiniciar explorer.exe: {exc}"}
+
+        msg = "Windows Explorer reiniciado — barra de tarefas e janelas recarregadas."
+        self.storage.log_action(
+            "live",
+            "maintenance",
+            "Reiniciar Windows Explorer",
+            "applied",
+            msg,
+            "taskkill /F /IM explorer.exe && start explorer.exe",
+        )
+        return {"ok": True, "message": msg}
+
+    def flush_dns(self) -> dict[str, Any]:
+        """Limpa o cache DNS via ipconfig /flushdns com fallback nativo dnsapi.DnsFlushResolverCache."""
+        ok, out, err = run_command(["ipconfig", "/flushdns"], timeout=10)
+        method_used = "ipconfig /flushdns"
+        if not ok and os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                flush_fn = ctypes.windll.dnsapi.DnsFlushResolverCache
+                flush_fn.argtypes = []
+                flush_fn.restype = wintypes.BOOL
+                if bool(flush_fn()):
+                    ok = True
+                    method_used = "dnsapi.DnsFlushResolverCache (Win32)"
+            except Exception as exc:
+                log.debug("Fallback DnsFlushResolverCache falhou: %s", exc)
+
+        msg = (
+            "Cache de rede (DNS) limpo com sucesso."
+            if ok
+            else "Não foi possível limpar o DNS (execute scripts/launch_agent_admin.bat como Administrador)."
+        )
+        self.storage.log_action(
+            "live",
+            "maintenance",
+            "Resetar Rede (Flush DNS)",
+            "applied" if ok else "failed",
+            msg,
+            method_used,
+        )
+        return {"ok": ok, "message": msg, "method": method_used, "raw_output": out or err}
+
+    def terminate_process_safe(self, pid: int = 0, name: str = "", force: bool = True) -> dict[str, Any]:
+        """Encerra um processo de usuário travado ou pesado, bloqueando processos críticos do sistema."""
+        pid_int = int(pid or 0)
+        raw_name = (name or "").strip()
+
+        if pid_int <= 0 and not raw_name:
+            return {"ok": False, "error": "Informe o PID ou nome do processo a encerrar."}
+
+        if pid_int > 0:
+            if pid_int <= 4 or pid_int == os.getpid():
+                return {"ok": False, "error": "Processo crítico protegido pelo IA-HARD."}
+            resolved = _get_process_image_name(pid_int) or raw_name or f"pid_{pid_int}"
+            low_res = resolved.lower()
+            if low_res in PROTECTED_PROCESSES:
+                return {
+                    "ok": False,
+                    "error": f"Bloqueado por segurança: '{resolved}' é um processo protegido do sistema.",
+                }
+            cmd = ["taskkill", "/PID", str(pid_int), "/T"]
+            if force:
+                cmd.append("/F")
+            ok, out, err = run_command(cmd, timeout=10)
+            msg = (
+                f"Processo {resolved} (PID {pid_int}) encerrado com segurança."
+                if ok
+                else f"Não foi possível encerrar {resolved} (PID {pid_int}): {err or out}"
+            )
+            self.storage.log_action(
+                "live",
+                "process_control",
+                f"Encerrar processo: {resolved} (PID {pid_int})",
+                "applied" if ok else "failed",
+                msg,
+                " ".join(cmd),
+            )
+            return {"ok": ok, "pid": pid_int, "name": resolved, "message": msg}
+
+        exe_name = raw_name if raw_name.lower().endswith(".exe") else f"{raw_name}.exe"
+        if raw_name.lower() in PROTECTED_PROCESSES or exe_name.lower() in PROTECTED_PROCESSES:
+            return {
+                "ok": False,
+                "error": f"Bloqueado por segurança: '{exe_name}' é um processo protegido do sistema.",
+            }
+        cmd = ["taskkill", "/IM", exe_name, "/T"]
+        if force:
+            cmd.append("/F")
+        ok, out, err = run_command(cmd, timeout=10)
+        msg = (
+            f"Aplicativo {exe_name} encerrado com segurança."
+            if ok
+            else f"Não foi possível encerrar {exe_name}: {err or out}"
+        )
+        self.storage.log_action(
+            "live",
+            "process_control",
+            f"Encerrar aplicativo: {exe_name}",
+            "applied" if ok else "failed",
+            msg,
+            " ".join(cmd),
+        )
+        return {"ok": ok, "pid": 0, "name": exe_name, "message": msg}

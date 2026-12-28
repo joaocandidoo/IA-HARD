@@ -42,11 +42,14 @@ def run_ze(
     stop_event = threading.Event()
 
     q = brain.quota.get_summary()
-    mode_label = "TEXTO" if text_mode else ("PUSH-TO-TALK" if ptt_mode else "WAKE WORD ('Zé' / 'Ei Zé')")
+    wake_info = f"{config.wake_engine.upper()} (RMS={config.vad_rms_threshold:.4f})"
+    mode_label = "TEXTO" if text_mode else ("PUSH-TO-TALK" if ptt_mode else f"WAKE WORD [{wake_info}]")
     print("\n" + "=" * 72)
     print(f" IA-HARD + Assistente Zé  |  Entrada: {mode_label}")
     print(f" IA-HARD: {'ATIVO' if live else 'DRY-RUN (Seguro)'}  |  Cota IA hoje: {q['used']}/{q['limit']}")
     print(f" Gemini: {'OK' if config.gemini_api_key else 'NÃO CONFIGURADO'}  |  Groq: {'OK' if config.groq_api_key else 'NÃO CONFIGURADO'}")
+    if not text_mode and not ptt_mode and config.wake_engine == "vosk":
+        print(f" Modelo Vosk: {config.vosk_model_path}")
     print(f" Obsidian Vault: {config.obsidian_vault_path or 'NÃO CONFIGURADO'}")
     print("=" * 72)
 
@@ -54,21 +57,31 @@ def run_ze(
         print("[AVISO] GROQ_API_KEY não configurada no .env — STT por voz requer Groq Whisper. Use --text ou configure .env.")
 
     voice.speak("Zé pronto e conectado ao IA-HARD. Pode chamar.")
+    if not text_mode and not ptt_mode:
+        wakes_display = ", ".join(f"'{w}'" for w in config.wake_words)
+        print(f"[1. WAKE] Escutando wake word ({wakes_display})...", flush=True)
 
     try:
         while not stop_event.is_set():
-            command = voice.listen_for_wake_and_command(stop_event=stop_event)
-            if command is None:
-                break
-            if not command.strip():
-                continue
+            try:
+                command = voice.listen_for_wake_and_command(stop_event=stop_event)
+                if command is None:
+                    break
+                if not command.strip():
+                    continue
 
-            reply = brain.process(command)
-            if reply.text:
-                print(f"[{reply.route}] ", end="")
-                voice.speak(reply.text)
-            if reply.should_exit:
-                break
+                print(f"[3. BRAIN] Processando: \"{command}\"", flush=True)
+                reply = brain.process(command)
+                if reply.text:
+                    print(f"[3. BRAIN] Rota={reply.route}", flush=True)
+                    voice.speak(reply.text)
+                if reply.should_exit:
+                    break
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                logging.getLogger(__name__).exception("Erro no ciclo principal do Zé")
+                print(f"[ERRO] Falha no ciclo do Zé: {type(exc).__name__}: {exc}", flush=True)
     except KeyboardInterrupt:
         print("\n[Zé] Interrompido pelo usuário.")
     finally:

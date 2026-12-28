@@ -6,5 +6,9 @@ if %errorlevel% neq 0 (
     exit /b
 )
 cd /d "%~dp0.."
-py -m ze_assistant.main %*
+if exist ".venv\Scripts\python.exe" (
+    ".venv\Scripts\python.exe" -m ze_assistant.main %*
+) else (
+    py -m ze_assistant.main %*
+)
 pause
