@@ -1,0 +1,11 @@
+{
+  "_comment": "Servidores MCP externos importados do Antigravity (formato padrao Antigravity / Claude Desktop).",
+  "mcpServers": {
+    "windows-desktop-v1": {
+      "command": "C:\\Users\\Joao Candido\\.gemini\\antigravity\\scratch\\windows-mcp-v1\\.venv\\Scripts\\python.exe",
+      "args": [
+        "C:\\Users\\Joao Candido\\.gemini\\antigravity\\scratch\\windows-mcp-v1\\server.py"
+      ]
+    }
+  }
+}

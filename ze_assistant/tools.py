@@ -10,22 +10,28 @@ Regras de segurança aplicadas em todas as ferramentas:
 from __future__ import annotations
 
 import ctypes
+import fnmatch
+import json
 import logging
 import os
 import re
 import subprocess
+import threading
 import unicodedata
+import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, quote_plus, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, urlparse
 
 from agent.ai_engine import IAHardAgent
-from agent.config import PROTECTED_PROCESSES
+from agent.config import DATA_DIR, PROTECTED_PROCESSES
 from agent.win32_native import is_admin, run_command, run_powershell
 
+from .code_reviewer import CodeReviewer
 from .config import ZeConfig
 from .market_tv import MarketTVService
+from .mcp_bridge import MCPBridgeManager
 from .mcp_client import ObsidianMCPClient
 
 log = logging.getLogger(__name__)
@@ -177,6 +183,200 @@ _CATASTROPHIC_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _FORBIDDEN_GIT_FLAGS = frozenset({"--hard", "--force", "-f", "--force-with-lease"})
 
+_GIT_SENSITIVE_IGNORE_PATTERNS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*secret*",
+    "*credentials*.json",
+    "*token*.json",
+    "*.sqlite*",
+    "*.db",
+)
+
+_GIT_EXTRA_PRIVATE_KEY_PATTERNS: tuple[str, ...] = (
+    "id_rsa",
+    "id_rsa.*",
+    "id_ed25519",
+    "id_ed25519.*",
+    "*.pfx",
+    "*.p12",
+    "*.kdbx",
+    "*.dpapi",
+    "*.encvault",
+)
+
+_REAL_PRIVATE_KEY_CONTENT_RE = re.compile(
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----\s+[A-Za-z0-9+/=\r\n]{32,}"
+)
+
+CONTACTS_PATH = DATA_DIR / "contacts.json"
+
+_SOCIAL_POST_PLATFORMS: dict[str, tuple[str, str, str]] = {
+    "linkedin": ("linkedin", "LinkedIn", "https://www.linkedin.com/feed/?shareActive=true"),
+    "linked in": ("linkedin", "LinkedIn", "https://www.linkedin.com/feed/?shareActive=true"),
+    "instagram": ("instagram", "Instagram", "https://www.instagram.com/"),
+    "insta": ("instagram", "Instagram", "https://www.instagram.com/"),
+    "x": ("x", "X", "https://x.com/compose/post"),
+    "x.com": ("x", "X", "https://x.com/compose/post"),
+    "twitter": ("x", "X", "https://x.com/compose/post"),
+}
+
+_PURE_OPEN_GITHUB_SITE_RE = re.compile(
+    r"^(?:(?:abre|abrir|abra|acessa|acessar|entra|entrar|vai\s+(?:pro|para\s+o|pra))\s+)?"
+    r"(?:o\s+|no\s+|site\s+(?:do\s+)?)?github(?:\.com)?$"
+)
+
+
+def has_git_intent(text: str) -> bool:
+    """Detecta intenção de Git/GitHub para garantir prioridade absoluta sobre open_app / abrir projeto."""
+    norm = _normalize_query(text).strip(" ?!.,;:-'\"")
+    if not norm:
+        return False
+    if _PURE_OPEN_GITHUB_SITE_RE.fullmatch(norm):
+        return False
+    if re.search(
+        r"\b(git|github|commit\w*|push|gitignore|repositorio|repo|sincroniz\w*)\b",
+        norm,
+    ):
+        return True
+    if re.search(
+        r"(?:^|\s)\.env\b|\b(?:tir\w*|remov\w*|limp\w*|apag\w*)\s+(?:o\s+)?\.?env\b|"
+        r"\barquivos?\s+confidenciais?\b|\bsegredos?\s+do\s+(?:git|github|projeto|repositorio|repo)\b",
+        norm,
+    ):
+        return True
+    if re.search(r"\batualiz\w*\s+(?:o\s+|no\s+|pro\s+|para\s+o\s+|do\s+)?(?:repositorio|repo|github)\b", norm):
+        return True
+    if re.search(r"\b(sobe|subir)\b", norm) and not re.search(r"\b(volume|som|audio)\b", norm):
+        return True
+    return False
+
+
+def has_code_review_intent(text: str) -> bool:
+    """Detecta intenção de análise, refatoração Clean Code ou rollback (prioridade sobre open_app)."""
+    norm = _normalize_query(text).strip(" ?!.,;:-'\"")
+    if not norm:
+        return False
+    return bool(
+        re.search(
+            r"\b(clean\s*code|refator\w*|code\s*smell\w*|duplicidad\w*|codigo\s+duplicado|"
+            r"revis(?:a|ar|e|ao)\s+(?:o\s+|de\s+)?codigo|analis(?:a|ar|e)\s+(?:o\s+|de\s+)?codigo|"
+            r"melhor(?:a|ar|e)\s+(?:o\s+)?codigo|limp(?:a|ar|e)\s+(?:o\s+)?codigo|"
+            r"rollback|desfaz(?:er)?\s+(?:a\s+)?(?:ultima\s+)?refator\w*|restaur(?:a|ar|e)\s+(?:o\s+)?backup\s+d[eo]\s+codigo)\b",
+            norm,
+        )
+    )
+
+
+def has_code_refactor_write_intent(text: str) -> bool:
+    """Detecta pedido de edição/refatoração ativa de código (exige Modo Faz Tudo)."""
+    norm = _normalize_query(text).strip(" ?!.,;:-'\"")
+    if not norm:
+        return False
+    if re.search(r"\b(rollback|desfaz(?:er)?\s+(?:a\s+)?(?:ultima\s+)?refator\w*)\b", norm):
+        return False
+    return bool(
+        re.search(
+            r"\b(refator\w*|aplic(?:a|ar|ue)\s+clean\s*code|limp(?:a|ar|e)\s+(?:as?\s+)?duplicidad\w*|"
+            r"remov(?:e|er|a)\s+(?:as?\s+)?duplicidad\w*|limp(?:a|ar|e)\s+(?:o\s+)?codigo|"
+            r"reescrev(?:e|er|a)\s+(?:o\s+)?(?:arquivo|codigo)|corrig(?:e|ir|a)\s+(?:o\s+)?(?:arquivo|codigo)|"
+            r"edit(?:a|ar|e)\s+(?:o\s+)?(?:arquivo|codigo))\b",
+            norm,
+        )
+    )
+
+
+def has_mcp_control_intent(text: str) -> bool:
+    """Detecta pedido de controle/automação via servidores MCP externos (exige Modo Faz Tudo)."""
+    norm = _normalize_query(text).strip(" ?!.,;:-'\"")
+    if not norm:
+        return False
+    return bool(
+        re.search(
+            r"\b(print\s+da\s+tela|tir(?:a|ar|e)\s+(?:um\s+)?print|screenshot|captur(?:a|ar|e)\s+(?:a\s+)?tela|"
+            r"grav(?:a|ar|e)\s+(?:a\s+)?tela|gravac(?:ao|oes)\s+de\s+(?:tela|video)|"
+            r"clic(?:a|ar|que)\s+(?:no|na|em|nos|nas)|mov(?:e|er|a)\s+o\s+mouse|arrast(?:a|ar|e)\s+o\s+mouse|"
+            r"digit(?:a|ar|e)\s+(?:na\s+tela|no\s+campo|isso|o\s+texto)|pression(?:a|ar|e)\s+(?:a\s+tecla|o\s+atalho)|"
+            r"ferramentas?\s+mcp|servidor(?:es)?\s+mcp|via\s+mcp|usando\s+mcp)\b",
+            norm,
+        )
+    )
+
+
+def _matches_git_secret_pattern(rel_path: str, strict_push_only: bool = False) -> bool:
+    """Verifica se um caminho relativo do Git bate com padrões confidenciais (.env, chaves, bancos, segredos)."""
+    cleaned = (rel_path or "").strip().strip('"').replace("\\", "/").lstrip("./")
+    if not cleaned:
+        return False
+    low_rel = cleaned.lower()
+    basename = Path(low_rel).name
+    if basename == ".gitignore":
+        return False
+
+    patterns = (
+        (".env", ".env.*", "*.pem", "*.key", *_GIT_EXTRA_PRIVATE_KEY_PATTERNS)
+        if strict_push_only
+        else (*_GIT_SENSITIVE_IGNORE_PATTERNS, *_GIT_EXTRA_PRIVATE_KEY_PATTERNS)
+    )
+    for pat in patterns:
+        pat_low = pat.lower()
+        if fnmatch.fnmatchcase(basename, pat_low) or fnmatch.fnmatchcase(low_rel, pat_low):
+            return True
+    for part in low_rel.split("/"):
+        if part == ".env" or fnmatch.fnmatchcase(part, ".env.*"):
+            return True
+    return False
+
+
+def _file_contains_private_key(path: Path) -> bool:
+    """Detecta blocos PEM reais de chave privada em arquivos pequenos do repositório."""
+    try:
+        if not path.is_file() or path.stat().st_size > 524288:
+            return False
+        sample = path.read_text(encoding="utf-8", errors="ignore")
+        return bool(_REAL_PRIVATE_KEY_CONTENT_RE.search(sample))
+    except OSError:
+        return False
+
+
+def _copy_to_windows_clipboard(text: str) -> tuple[bool, str]:
+    """Copia texto Unicode para a área de transferência do Windows com fallback em camadas."""
+    try:
+        import pyperclip
+
+        pyperclip.copy(text)
+        return True, "pyperclip"
+    except Exception:
+        pass
+
+    try:
+        import tkinter as tk
+
+        root = tk.Tk()
+        root.withdraw()
+        root.clipboard_clear()
+        root.clipboard_append(text)
+        root.update()
+        root.destroy()
+        return True, "tkinter"
+    except Exception:
+        pass
+
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["clip.exe"],
+            input=b"\xff\xfe" + text.encode("utf-16-le"),
+            check=True,
+            timeout=5,
+            creationflags=creationflags,
+        )
+        return True, "clip"
+    except Exception as exc:
+        return False, str(exc)
+
 _USER_FOLDER_ALIASES = frozenset(
     {
         "desktop",
@@ -279,6 +479,8 @@ class ZeToolkit:
         confirm_fn: ConfirmationCallback,
         mcp_client: ObsidianMCPClient | None = None,
         auto_confirm_panel_actions: bool = False,
+        mcp_bridge: MCPBridgeManager | None = None,
+        code_reviewer: CodeReviewer | None = None,
     ) -> None:
         self.agent = agent
         self.config = config
@@ -286,11 +488,90 @@ class ZeToolkit:
         self.auto_confirm_panel_actions = auto_confirm_panel_actions
         self.market = MarketTVService()
         self.mcp_obsidian = mcp_client or ObsidianMCPClient(vault_path=config.obsidian_vault_path)
+        self.mcp_bridge = mcp_bridge or MCPBridgeManager()
+        self.code_reviewer = code_reviewer or CodeReviewer(config)
+        self.full_control_mode: bool = False
+        self._abort_event = threading.Event()
         self._last_clipboard_text: str = ""
 
     def close(self) -> None:
         self.market.close()
         self.mcp_obsidian.close()
+        self.mcp_bridge.close()
+        self.code_reviewer.close()
+
+    def set_full_control_mode(self, enabled: bool) -> dict[str, Any]:
+        """Ativa ou desativa o Modo Faz Tudo e gerencia a conexão sob demanda da ponte MCP."""
+        target = bool(enabled)
+        if target:
+            self._abort_event.clear()
+            self.full_control_mode = True
+            status = self.mcp_bridge.connect_all()
+            self.agent.storage.log_action(
+                "full_control",
+                "enable_full_control_mode",
+                f"Modo Faz Tudo ativado ({status.get('tool_count', 0)} tools MCP)",
+                "applied",
+                "",
+            )
+            return {"ok": True, "full_control_mode": True, "mcp": status}
+
+        self._abort_event.set()
+        self.full_control_mode = False
+        status = self.mcp_bridge.disconnect_all()
+        self.agent.storage.log_action(
+            "full_control",
+            "disable_full_control_mode",
+            "Modo Faz Tudo desativado",
+            "applied",
+            "",
+        )
+        return {"ok": True, "full_control_mode": False, "mcp": status}
+
+    def abort_current_action(self) -> None:
+        self._abort_event.set()
+        self.mcp_bridge.abort_current_action()
+
+    def reset_abort(self) -> None:
+        self._abort_event.clear()
+        self.mcp_bridge.reset_abort()
+
+    # ------------------------------------------------------------------
+    # Clean Code (análise somente leitura + refatoração ativa + rollback)
+    # ------------------------------------------------------------------
+    def analyze_clean_code(self, project_name: str, target_file: str = "") -> dict[str, Any]:
+        return self.code_reviewer.analyze_clean_code(project_name=project_name, target_file=target_file)
+
+    def refactor_clean_code(
+        self, project_name: str, target_file: str, instruction: str = ""
+    ) -> dict[str, Any]:
+        res = self.code_reviewer.refactor_clean_code(
+            project_name=project_name,
+            target_file=target_file,
+            instruction=instruction,
+            full_control_mode=self.full_control_mode,
+        )
+        if res.get("ok"):
+            self.agent.storage.log_action(
+                "clean_code",
+                "refactor_clean_code",
+                f"Refatoração Clean Code: {res.get('project')}/{res.get('file')}",
+                "applied",
+                str(res.get("backup_dir") or ""),
+            )
+        return res
+
+    def rollback_last_refactor(self) -> dict[str, Any]:
+        res = self.code_reviewer.rollback_last_refactor()
+        if res.get("ok"):
+            self.agent.storage.log_action(
+                "clean_code",
+                "rollback_last_refactor",
+                f"Rollback: {res.get('project')} ({len(res.get('restored_files') or [])} arquivo(s))",
+                "applied",
+                str(res.get("backup_dir") or ""),
+            )
+        return res
 
     def _confirm_destructive(self, action_type: str, summary: str, cmd_preview: str = "") -> tuple[bool, str]:
         if self.auto_confirm_panel_actions and action_type in {
@@ -1432,8 +1713,145 @@ class ZeToolkit:
             "spoken_text": spoken,
         }
 
+    def _collect_git_secret_violations(self, repo: Path, check_head: bool = False) -> list[str]:
+        """Retorna arquivos `.env` ou chaves privadas que ainda estejam staged/rastreados antes de commit/push."""
+        offenders: list[str] = []
+
+        def _check_paths(paths: list[str], strict_only: bool) -> None:
+            for raw_p in paths:
+                rel = raw_p.strip().strip('"')
+                if not rel:
+                    continue
+                if _matches_git_secret_pattern(rel, strict_push_only=strict_only) or _file_contains_private_key(repo / rel):
+                    if rel not in offenders:
+                        offenders.append(rel)
+
+        ok_st, st_out, _ = self._run_git_safe(
+            repo, ["diff", "--cached", "--diff-filter=ACMRT", "--name-only"], timeout=15
+        )
+        if ok_st and st_out:
+            _check_paths(st_out.splitlines(), strict_only=False)
+
+        ok_ls, ls_out, _ = self._run_git_safe(repo, ["ls-files"], timeout=15)
+        if ok_ls and ls_out:
+            _check_paths(ls_out.splitlines(), strict_only=True)
+
+        if check_head:
+            ok_hd, hd_out, _ = self._run_git_safe(repo, ["ls-tree", "-r", "--name-only", "HEAD"], timeout=15)
+            if ok_hd and hd_out:
+                _check_paths(hd_out.splitlines(), strict_only=True)
+
+        return offenders
+
+    def git_sanitize_secrets(self, project_name: str) -> dict[str, Any]:
+        """Blinda `.gitignore` com padrões sensíveis e remove segredos já rastreados do índice (`git rm --cached`)."""
+        repo, available = self._find_git_project(project_name)
+        if repo is None:
+            avail_txt = f" Projetos disponíveis: {', '.join(available[:8])}." if available else ""
+            return {
+                "ok": False,
+                "error": f"Não encontrei o repositório Git '{project_name}' no Desktop.{avail_txt}",
+                "available_projects": available[:10],
+            }
+
+        gitignore_path = repo / ".gitignore"
+        existing_content = ""
+        if gitignore_path.exists():
+            try:
+                existing_content = gitignore_path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                return {"ok": False, "project": repo.name, "error": f"Falha ao ler .gitignore: {exc}"}
+
+        existing_rules = {
+            ln.strip()
+            for ln in existing_content.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        }
+        missing_patterns = [p for p in _GIT_SENSITIVE_IGNORE_PATTERNS if p not in existing_rules]
+        gitignore_updated = False
+
+        if missing_patterns:
+            prefix = ""
+            if existing_content and not existing_content.endswith("\n"):
+                prefix = "\n"
+            block = (
+                f"{prefix}\n# Blindagem automatica de segredos (Ze Assistant)\n"
+                + "\n".join(missing_patterns)
+                + "\n"
+            )
+            try:
+                gitignore_path.write_text(existing_content + block, encoding="utf-8")
+                gitignore_updated = True
+            except OSError as exc:
+                return {"ok": False, "project": repo.name, "error": f"Falha ao atualizar .gitignore: {exc}"}
+
+        ok_ls, ls_out, ls_err = self._run_git_safe(repo, ["ls-files"], timeout=20)
+        if not ok_ls:
+            return {
+                "ok": False,
+                "project": repo.name,
+                "error": sanitize_for_api((ls_err or ls_out or "Falha ao listar arquivos rastreados no Git.")[:300]),
+            }
+
+        tracked_files = [ln.strip().strip('"') for ln in ls_out.splitlines() if ln.strip()]
+        tracked_secrets = [
+            rel
+            for rel in tracked_files
+            if _matches_git_secret_pattern(rel, strict_push_only=False) or _file_contains_private_key(repo / rel)
+        ]
+
+        removed_from_index: list[str] = []
+        for idx in range(0, len(tracked_secrets), 40):
+            batch = tracked_secrets[idx : idx + 40]
+            ok_rm, rm_out, rm_err = self._run_git_safe(
+                repo, ["rm", "--cached", "--ignore-unmatch", "--", *batch], timeout=30
+            )
+            if not ok_rm:
+                return {
+                    "ok": False,
+                    "project": repo.name,
+                    "error": sanitize_for_api((rm_err or rm_out or "Falha no git rm --cached.")[:300]),
+                }
+            removed_from_index.extend(batch)
+
+        self.agent.storage.log_action(
+            "voice_tool",
+            "git_sanitize_secrets",
+            f"Blindagem Git {repo.name}",
+            "applied",
+            f"gitignore+{len(missing_patterns)}, untracked={len(removed_from_index)}",
+        )
+
+        if removed_from_index:
+            spoken = (
+                f"Blindagem concluída no projeto {repo.name}: atualizei o gitignore e removi "
+                f"{len(removed_from_index)} arquivo{'s' if len(removed_from_index) != 1 else ''} confidencial"
+                f"{'is' if len(removed_from_index) != 1 else ''} do índice do Git sem apagar do seu disco. "
+                "Tudo pronto para commitar e limpar do GitHub."
+            )
+        elif gitignore_updated:
+            spoken = (
+                f"Atualizei o gitignore do projeto {repo.name} com a proteção de arquivos confidenciais "
+                "e confirmei que nenhum segredo está rastreado no Git."
+            )
+        else:
+            spoken = (
+                f"O projeto {repo.name} já está blindado: gitignore protegido e nenhum arquivo .env ou chave rastreado."
+            )
+
+        return {
+            "ok": True,
+            "project": repo.name,
+            "path": str(repo),
+            "gitignore_updated": gitignore_updated,
+            "added_patterns": missing_patterns,
+            "removed_from_index": removed_from_index,
+            "removed_count": len(removed_from_index),
+            "spoken_text": spoken,
+        }
+
     def git_sync_project(self, project_name: str, commit_message: str = "") -> dict[str, Any]:
-        """Executa git status, git add -A, git commit e git push seguros em um projeto do Desktop."""
+        """Executa blindagem de segredos, git status, git add -A, git commit e git push seguros em um projeto do Desktop."""
         repo, available = self._find_git_project(project_name)
         if repo is None:
             avail_txt = f" Projetos disponíveis: {', '.join(available[:8])}." if available else ""
@@ -1457,6 +1875,17 @@ class ZeToolkit:
                 "project": repo.name,
                 "branch": branch,
                 "error": f"O projeto {repo.name} está em detached HEAD. Selecione uma branch antes de sincronizar.",
+            }
+
+        # Blindagem automática obrigatória ANTES de qualquer git add / commit / push
+        sanitize_res = self.git_sanitize_secrets(repo.name)
+        if not sanitize_res.get("ok"):
+            return {
+                "ok": False,
+                "project": repo.name,
+                "branch": branch,
+                "step": "sanitize",
+                "error": sanitize_res.get("error") or "Falha na blindagem de arquivos confidenciais.",
             }
 
         ok_st, st_out, st_err = self._run_git_safe(repo, ["status", "--porcelain"], timeout=15)
@@ -1483,19 +1912,47 @@ class ZeToolkit:
                     "error": sanitize_for_api((add_err or add_out or "Falha no git add -A.")[:300]),
                 }
 
-            clean_msg = re.sub(r"[\r\n]+", " ", (commit_message or "")).strip()
-            final_msg = clean_msg or self._generate_commit_message(porcelain_lines)
-            ok_cm, cm_out, cm_err = self._run_git_safe(repo, ["commit", "-m", final_msg], timeout=30)
-            if not ok_cm:
-                err_txt = sanitize_for_api((cm_err or cm_out or "Falha no git commit.")[:300])
-                return {
-                    "ok": False,
-                    "project": repo.name,
-                    "branch": branch,
-                    "step": "commit",
-                    "error": err_txt,
-                }
-            committed = True
+            # Se algum segredo entrou em stage (ex.: regra ! em .gitignore), remove do índice imediatamente
+            staged_violations = self._collect_git_secret_violations(repo, check_head=False)
+            if staged_violations:
+                self._run_git_safe(
+                    repo, ["rm", "--cached", "--ignore-unmatch", "--", *staged_violations], timeout=20
+                )
+                still_staged = self._collect_git_secret_violations(repo, check_head=False)
+                if still_staged:
+                    return {
+                        "ok": False,
+                        "project": repo.name,
+                        "branch": branch,
+                        "step": "secret_guard",
+                        "blocked_secrets": still_staged,
+                        "error": (
+                            f"Push bloqueado por segurança: arquivos confidenciais continuam staged "
+                            f"({', '.join(still_staged[:5])})."
+                        ),
+                    }
+
+            # Revalida se restou algo staged após eventual remoção de segredo
+            ok_st_after, st_after_out, _ = self._run_git_safe(repo, ["status", "--porcelain"], timeout=15)
+            staged_lines = [
+                ln for ln in (st_after_out.splitlines() if ok_st_after else porcelain_lines)
+                if ln.strip() and not ln.startswith("??")
+            ]
+
+            if staged_lines:
+                clean_msg = re.sub(r"[\r\n]+", " ", (commit_message or "")).strip()
+                final_msg = clean_msg or self._generate_commit_message(staged_lines)
+                ok_cm, cm_out, cm_err = self._run_git_safe(repo, ["commit", "-m", final_msg], timeout=30)
+                if not ok_cm:
+                    err_txt = sanitize_for_api((cm_err or cm_out or "Falha no git commit.")[:300])
+                    return {
+                        "ok": False,
+                        "project": repo.name,
+                        "branch": branch,
+                        "step": "commit",
+                        "error": err_txt,
+                    }
+                committed = True
 
         # Verifica se há commits para subir quando não houve commit novo
         ok_sb, sb_out, _ = self._run_git_safe(repo, ["status", "--short", "--branch"], timeout=15)
@@ -1503,16 +1960,34 @@ class ZeToolkit:
         _, ahead, _ = self._parse_git_branch_header(header)
 
         if not committed and ahead == 0:
-            spoken = f"O projeto {repo.name} na branch {branch} já está limpo e sincronizado com o GitHub."
+            spoken = f"O projeto {repo.name} na branch {branch} já está limpo, blindado e sincronizado com o GitHub."
             return {
                 "ok": True,
                 "project": repo.name,
                 "branch": branch,
                 "committed": False,
                 "pushed": False,
+                "sanitized_removed": sanitize_res.get("removed_from_index", []),
                 "changed_count": 0,
                 "detail": spoken,
                 "spoken_text": spoken,
+            }
+
+        # Trava final incondicional: NUNCA permite git push se .env ou chave privada continuar no commit/índice
+        pre_push_secrets = self._collect_git_secret_violations(repo, check_head=True)
+        if pre_push_secrets:
+            return {
+                "ok": False,
+                "project": repo.name,
+                "branch": branch,
+                "committed": committed,
+                "pushed": False,
+                "step": "pre_push_secret_guard",
+                "blocked_secrets": pre_push_secrets,
+                "error": (
+                    f"Push bloqueado por segurança: detectei arquivo .env ou chave privada no commit "
+                    f"({', '.join(pre_push_secrets[:5])})."
+                ),
             }
 
         ok_push, push_out, push_err = self._run_git_safe(repo, ["push"], timeout=45)
@@ -1536,14 +2011,20 @@ class ZeToolkit:
             "applied",
             final_msg or "push pendente",
         )
+        removed_secrets_cnt = int(sanitize_res.get("removed_count") or 0)
+        secret_note = (
+            f" Também removi {removed_secrets_cnt} arquivo{'s' if removed_secrets_cnt != 1 else ''} confidencial"
+            f"{'is' if removed_secrets_cnt != 1 else ''} do GitHub mantendo no seu PC."
+            if removed_secrets_cnt > 0
+            else ""
+        )
         if committed:
             spoken = (
-                f"Pronto! Salvei {len(porcelain_lines)} alteração"
-                f"{'ões' if len(porcelain_lines) != 1 else ''} e subi o projeto {repo.name} "
-                f"na branch {branch} para o GitHub."
+                f"Pronto! Salvei as alterações com o commit '{final_msg}' e subi o projeto {repo.name} "
+                f"na branch {branch} para o GitHub.{secret_note}"
             )
         else:
-            spoken = f"Pronto! Subi os commits pendentes do projeto {repo.name} na branch {branch} para o GitHub."
+            spoken = f"Pronto! Subi os commits pendentes do projeto {repo.name} na branch {branch} para o GitHub.{secret_note}"
 
         return {
             "ok": True,
@@ -1552,8 +2033,253 @@ class ZeToolkit:
             "committed": committed,
             "commit_message": final_msg,
             "pushed": True,
+            "sanitized_removed": sanitize_res.get("removed_from_index", []),
             "changed_count": len(porcelain_lines),
             "detail": spoken,
+            "spoken_text": spoken,
+        }
+
+    # ------------------------------------------------------------------
+    # 7.5 Assistente Social — Modo Copiloto Seguro (WhatsApp & Redes Sociais)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _normalize_phone_number(raw_phone: str) -> str:
+        raw = (raw_phone or "").strip()
+        digits = re.sub(r"\D", "", raw)
+        if not digits:
+            return ""
+        if len(digits) in {11, 12} and digits.startswith("0"):
+            digits = digits.lstrip("0")
+        if not raw.startswith("+") and len(digits) in {10, 11}:
+            digits = f"55{digits}"
+        if len(digits) < 8 or len(digits) > 15:
+            return ""
+        return digits
+
+    @staticmethod
+    def _load_contacts_map() -> dict[str, str]:
+        if not CONTACTS_PATH.exists():
+            return {}
+        try:
+            data = json.loads(CONTACTS_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+        contacts: dict[str, str] = {}
+        if isinstance(data, dict):
+            source = data.get("contacts") if isinstance(data.get("contacts"), (dict, list)) else data
+            if isinstance(source, dict):
+                for k, v in source.items():
+                    if isinstance(v, str):
+                        contacts[str(k).strip()] = v.strip()
+                    elif isinstance(v, dict) and v.get("phone"):
+                        label = str(v.get("name") or k).strip()
+                        contacts[label] = str(v["phone"]).strip()
+            elif isinstance(source, list):
+                for item in source:
+                    if isinstance(item, dict) and item.get("name") and item.get("phone"):
+                        contacts[str(item["name"]).strip()] = str(item["phone"]).strip()
+        elif isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and item.get("name") and item.get("phone"):
+                    contacts[str(item["name"]).strip()] = str(item["phone"]).strip()
+        return {k: v for k, v in contacts.items() if k and v}
+
+    @staticmethod
+    def _save_contacts_map(contacts: dict[str, str]) -> None:
+        CONTACTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = CONTACTS_PATH.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(contacts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, CONTACTS_PATH)
+
+    @staticmethod
+    def _open_in_default_browser(url: str) -> None:
+        try:
+            os.startfile(url)  # type: ignore[attr-defined]
+        except (AttributeError, OSError):
+            if not webbrowser.open(url):
+                raise OSError(f"Falha ao abrir URL no navegador padrão: {url}")
+
+    def save_contact(self, name: str, phone: str) -> dict[str, Any]:
+        """Salva ou atualiza um contato em `data/contacts.json` para uso rápido no WhatsApp."""
+        clean_name = re.sub(r"\s+", " ", (name or "")).strip()
+        if not clean_name:
+            return {"ok": False, "error": "Informe o nome do contato."}
+
+        norm_phone = self._normalize_phone_number(phone)
+        if not norm_phone:
+            return {
+                "ok": False,
+                "error": f"Telefone inválido: '{phone}'. Informe DDD + número (ex: 11999998888).",
+            }
+
+        contacts = self._load_contacts_map()
+        target_norm = _normalize_query(clean_name)
+        existing_key = next((k for k in contacts if _normalize_query(k) == target_norm), None)
+        if existing_key and existing_key != clean_name:
+            contacts.pop(existing_key, None)
+        contacts[clean_name] = norm_phone
+        self._save_contacts_map(contacts)
+
+        self.agent.storage.log_action(
+            "voice_tool", "save_contact", f"Contato salvo: {clean_name}", "applied", str(CONTACTS_PATH)
+        )
+        spoken = f"Salvei o contato de {clean_name} na sua agenda do Zé."
+        return {
+            "ok": True,
+            "name": clean_name,
+            "phone": norm_phone,
+            "contacts_file": str(CONTACTS_PATH),
+            "spoken_text": spoken,
+        }
+
+    def list_contacts(self, query: str = "") -> dict[str, Any]:
+        """Consulta contatos salvos em `data/contacts.json`."""
+        contacts = self._load_contacts_map()
+        q_norm = _normalize_query(query)
+        matched = [
+            {"name": k, "phone": v}
+            for k, v in sorted(contacts.items(), key=lambda kv: _normalize_query(kv[0]))
+            if not q_norm or q_norm in _normalize_query(k)
+        ]
+        if not matched:
+            spoken = (
+                f"Não encontrei nenhum contato para '{query}'."
+                if query
+                else "Você ainda não tem contatos salvos em contacts.json."
+            )
+        else:
+            names = ", ".join(c["name"] for c in matched[:6])
+            spoken = f"Encontrei {len(matched)} contato{'s' if len(matched) != 1 else ''}: {names}."
+        return {"ok": True, "count": len(matched), "contacts": matched[:25], "spoken_text": spoken}
+
+    def whatsapp_prepare_message(self, contact_or_phone: str, message: str = "") -> dict[str, Any]:
+        """Prepara mensagem no WhatsApp via link oficial `wa.me` no navegador padrão (Modo Copiloto, 0 risco de ban)."""
+        raw_target = (contact_or_phone or "").strip()
+        if not raw_target:
+            return {"ok": False, "error": "Informe o nome do contato ou número de telefone."}
+
+        clean_msg = (message or "").strip()
+        has_letters = bool(re.search(r"[A-Za-zÀ-ÿ]", raw_target))
+        resolved_name = raw_target
+        resolved_phone = ""
+
+        if not has_letters:
+            resolved_phone = self._normalize_phone_number(raw_target)
+
+        if not resolved_phone:
+            contacts = self._load_contacts_map()
+            q_norm = _normalize_query(raw_target)
+            exact = next(((k, v) for k, v in contacts.items() if _normalize_query(k) == q_norm), None)
+            if exact is not None:
+                resolved_name, raw_saved_phone = exact
+                resolved_phone = self._normalize_phone_number(raw_saved_phone)
+            else:
+                partials = [(k, v) for k, v in contacts.items() if q_norm and q_norm in _normalize_query(k)]
+                if len(partials) == 1:
+                    resolved_name, raw_saved_phone = partials[0]
+                    resolved_phone = self._normalize_phone_number(raw_saved_phone)
+                elif len(partials) > 1:
+                    ambig = ", ".join(k for k, _ in partials[:5])
+                    return {
+                        "ok": False,
+                        "ambiguous": True,
+                        "matches": [k for k, _ in partials[:5]],
+                        "error": f"Encontrei mais de um contato parecido com '{raw_target}': {ambig}. Qual deles?",
+                    }
+
+        if not resolved_phone:
+            return {
+                "ok": False,
+                "needs_phone": True,
+                "contact": raw_target,
+                "error": (
+                    f"Não encontrei '{raw_target}' em data/contacts.json. "
+                    "Informe o número com DDD ou salve o contato usando save_contact."
+                ),
+            }
+
+        encoded_msg = quote(clean_msg, safe="")
+        url = f"https://wa.me/{resolved_phone}?text={encoded_msg}" if encoded_msg else f"https://wa.me/{resolved_phone}"
+        try:
+            self._open_in_default_browser(url)
+        except OSError as exc:
+            return {"ok": False, "error": f"Não consegui abrir o WhatsApp no navegador: {exc}"}
+
+        self.agent.storage.log_action(
+            "voice_tool",
+            "whatsapp_prepare_message",
+            f"WhatsApp copiloto: {resolved_name}",
+            "applied",
+            f"wa.me/{resolved_phone}",
+        )
+        spoken = (
+            f"Pronto! Abri o WhatsApp para {resolved_name} com a mensagem já preenchida, "
+            "pronta para você revisar e apertar enviar."
+            if clean_msg
+            else f"Abri a conversa do WhatsApp com {resolved_name} no navegador."
+        )
+        return {
+            "ok": True,
+            "contact": resolved_name,
+            "phone": resolved_phone,
+            "url": url,
+            "has_message": bool(clean_msg),
+            "spoken_text": spoken,
+        }
+
+    def social_prepare_post(self, platform: str, text: str) -> dict[str, Any]:
+        """Copia o texto do post para o clipboard do Windows e abre a página de criação da rede social."""
+        raw_plat = _normalize_query(platform).strip(" ?!.,;:-'\"")
+        plat_info = _SOCIAL_POST_PLATFORMS.get(raw_plat)
+        if plat_info is None:
+            return {
+                "ok": False,
+                "error": "Plataforma inválida. Escolha 'linkedin', 'instagram' ou 'x'.",
+            }
+
+        clean_text = (text or "").strip()
+        if not clean_text:
+            return {"ok": False, "error": "Informe o texto ou legenda do post para copiar."}
+
+        canonical_id, display_name, compose_url = plat_info
+        copied_ok, clip_backend = _copy_to_windows_clipboard(clean_text)
+        if not copied_ok:
+            return {
+                "ok": False,
+                "platform": canonical_id,
+                "error": f"Falha ao copiar texto para a área de transferência: {clip_backend}",
+            }
+
+        try:
+            self._open_in_default_browser(compose_url)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "platform": canonical_id,
+                "copied_to_clipboard": True,
+                "error": f"Copiei o texto para o Ctrl+V, mas falhei ao abrir o navegador: {exc}",
+            }
+
+        self.agent.storage.log_action(
+            "voice_tool",
+            "social_prepare_post",
+            f"Post copiloto ({display_name})",
+            "applied",
+            compose_url,
+        )
+        spoken = (
+            f"Pronto! O texto já está copiado na sua área de transferência e abri a página de criação de post "
+            f"do {display_name}. É só dar Control V para colar, revisar e publicar."
+        )
+        return {
+            "ok": True,
+            "platform": canonical_id,
+            "platform_label": display_name,
+            "url": compose_url,
+            "copied_to_clipboard": True,
+            "clipboard_backend": clip_backend,
+            "chars": len(clean_text),
             "spoken_text": spoken,
         }
 
@@ -1663,6 +2389,23 @@ class ZeToolkit:
                 log.exception("Erro ao ler clipboard")
                 return {"ok": False, "error": f"Erro em ler_clipboard: {exc}"}
 
+        if name.startswith("mcp__"):
+            if not self.full_control_mode:
+                return {
+                    "ok": False,
+                    "requires_full_control": True,
+                    "error": "Modo Faz Tudo desligado.",
+                    "spoken_text": (
+                        "Para usar ferramentas de controle via MCP, ative primeiro o botão Modo Faz Tudo no painel."
+                    ),
+                }
+            try:
+                res = self.mcp_bridge.call_tool(name, params, abort_flag=self._abort_event)
+                return self._sanitize_mcp_payload(res)
+            except Exception as exc:
+                log.exception("Erro ao executar ferramenta MCP externa '%s'", name)
+                return {"ok": False, "error": f"Erro MCP em {name}: {exc}"}
+
         if self.mcp_obsidian.has_tool(name):
             try:
                 return self._execute_mcp_tool(name, params)
@@ -1696,8 +2439,28 @@ class ZeToolkit:
             "search_youtube": lambda: self.search_youtube(str(params.get("query", ""))),
             "run_shortcut": lambda: self.run_shortcut(str(params.get("action", "")), int(params.get("steps", 5))),
             "git_status_project": lambda: self.git_status_project(str(params.get("project_name", ""))),
+            "git_sanitize_secrets": lambda: self.git_sanitize_secrets(str(params.get("project_name", ""))),
             "git_sync_project": lambda: self.git_sync_project(
                 str(params.get("project_name", "")), str(params.get("commit_message", ""))
+            ),
+            "analyze_clean_code": lambda: self.analyze_clean_code(
+                str(params.get("project_name", "")), str(params.get("target_file", ""))
+            ),
+            "refactor_clean_code": lambda: self.refactor_clean_code(
+                str(params.get("project_name", "")),
+                str(params.get("target_file", "")),
+                str(params.get("instruction", "")),
+            ),
+            "rollback_last_refactor": lambda: self.rollback_last_refactor(),
+            "save_contact": lambda: self.save_contact(
+                str(params.get("name", "")), str(params.get("phone", ""))
+            ),
+            "list_contacts": lambda: self.list_contacts(str(params.get("query", ""))),
+            "whatsapp_prepare_message": lambda: self.whatsapp_prepare_message(
+                str(params.get("contact_or_phone", "")), str(params.get("message", ""))
+            ),
+            "social_prepare_post": lambda: self.social_prepare_post(
+                str(params.get("platform", "")), str(params.get("text", ""))
             ),
             "focus_window": lambda: self.focus_window(str(params.get("query", ""))),
             "close_app": lambda: self.close_app(str(params.get("target", "")), force=bool(params.get("force", False))),
@@ -1731,9 +2494,9 @@ class ZeToolkit:
             return {"ok": False, "error": f"Erro em {name}: {exc}"}
 
     @staticmethod
-    def get_builtin_tool_declarations() -> list[dict[str, Any]]:
+    def get_builtin_tool_declarations(include_full_control: bool = False) -> list[dict[str, Any]]:
         """Declarações nativas enxutas de Function Calling (mínimo de tokens por schema)."""
-        return [
+        decls: list[dict[str, Any]] = [
             {
                 "name": "ler_clipboard",
                 "description": "Lê o texto copiado atualmente na área de transferência do sistema (Ctrl+C / Clipboard).",
@@ -1942,10 +2705,27 @@ class ZeToolkit:
                 },
             },
             {
+                "name": "git_sanitize_secrets",
+                "description": (
+                    "Blinda o .gitignore contra arquivos confidenciais (.env, chaves, tokens, bancos) e remove "
+                    "arquivos sensíveis já rastreados do índice do Git (git rm --cached) sem apagá-los do disco."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "project_name": {
+                            "type": "string",
+                            "description": "Nome da pasta/projeto Git no Desktop (ex: IA-HARD, CandInvest).",
+                        }
+                    },
+                    "required": ["project_name"],
+                },
+            },
+            {
                 "name": "git_sync_project",
                 "description": (
-                    "Salva e sobe atualizações de um projeto Git no Desktop para o GitHub "
-                    "(git status, git add -A, git commit e git push seguros, sem comandos destrutivos)."
+                    "Blinda arquivos sensíveis (.env), salva e sobe atualizações de um projeto Git no Desktop para o GitHub "
+                    "(git add -A, git commit e git push seguros). Preserve commit_message exatamente como o usuário pediu."
                 ),
                 "parameters": {
                     "type": "object",
@@ -1956,10 +2736,75 @@ class ZeToolkit:
                         },
                         "commit_message": {
                             "type": "string",
-                            "description": "Mensagem opcional do commit; deixe vazio para gerar automaticamente.",
+                            "description": "Mensagem EXATA de commit ditada pelo usuário; deixe vazio apenas se ele não pediu frase específica.",
                         },
                     },
                     "required": ["project_name"],
+                },
+            },
+            {
+                "name": "save_contact",
+                "description": "Salva ou atualiza o nome e telefone de um contato em data/contacts.json para o WhatsApp.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Nome do contato."},
+                        "phone": {"type": "string", "description": "Telefone com DDD (ex: 11999998888 ou +5511999998888)."},
+                    },
+                    "required": ["name", "phone"],
+                },
+            },
+            {
+                "name": "list_contacts",
+                "description": "Consulta contatos salvos na agenda local data/contacts.json.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Filtro opcional pelo nome do contato."}
+                    },
+                },
+            },
+            {
+                "name": "whatsapp_prepare_message",
+                "description": (
+                    "Modo Copiloto WhatsApp: resolve contato ou telefone e abre https://wa.me/{phone}?text=... "
+                    "no navegador padrão com a mensagem já preenchida pronta para revisar e enviar."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "contact_or_phone": {
+                            "type": "string",
+                            "description": "Nome do contato salvo em contacts.json ou número de telefone direto.",
+                        },
+                        "message": {
+                            "type": "string",
+                            "description": "Texto da mensagem a preencher no WhatsApp.",
+                        },
+                    },
+                    "required": ["contact_or_phone", "message"],
+                },
+            },
+            {
+                "name": "social_prepare_post",
+                "description": (
+                    "Modo Copiloto Redes Sociais: copia o texto/legenda para o clipboard do Windows (Ctrl+V) e "
+                    "abre a página de criação de post no navegador logado ('linkedin', 'instagram' ou 'x')."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "platform": {
+                            "type": "string",
+                            "enum": ["linkedin", "instagram", "x"],
+                            "description": "Rede social de destino: linkedin, instagram ou x.",
+                        },
+                        "text": {
+                            "type": "string",
+                            "description": "Texto ou legenda pronta para copiar para a área de transferência.",
+                        },
+                    },
+                    "required": ["platform", "text"],
                 },
             },
             {
@@ -2056,17 +2901,63 @@ class ZeToolkit:
                     "required": ["ticker"],
                 },
             },
+            {
+                "name": "analyze_clean_code",
+                "description": (
+                    "Analisa duplicidades, funções longas e code smells em um projeto ou arquivo (somente leitura, sempre disponível)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "project_name": {"type": "string", "description": "Nome do projeto (ex: IA-HARD, CandInvest)."},
+                        "target_file": {"type": "string", "description": "Arquivo específico opcional dentro do projeto."},
+                    },
+                    "required": ["project_name"],
+                },
+            },
+            {
+                "name": "rollback_last_refactor",
+                "description": "Desfaz imediatamente a última refatoração Clean Code restaurando os arquivos do backup.",
+                "parameters": {"type": "object", "properties": {}},
+            },
         ]
+        if include_full_control:
+            decls.append(
+                {
+                    "name": "refactor_clean_code",
+                    "description": (
+                        "Refatora um arquivo com Clean Code (remove duplicidades e extrai helpers), cria backup automático "
+                        "e valida sintaxe (restaura backup se falhar). Requer Modo Faz Tudo ativo."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "project_name": {"type": "string", "description": "Nome do projeto (ex: IA-HARD, CandInvest)."},
+                            "target_file": {"type": "string", "description": "Caminho relativo ou nome do arquivo a refatorar."},
+                            "instruction": {"type": "string", "description": "Instrução opcional de refatoração."},
+                        },
+                        "required": ["project_name", "target_file"],
+                    },
+                }
+            )
+        return decls
 
-    def get_tool_declarations(self) -> list[dict[str, Any]]:
-        """Mescla ferramentas locais do Zé com ferramentas descobertas automaticamente via servidor MCP."""
-        decls = self.get_builtin_tool_declarations()
+    def get_tool_declarations(self, include_full_control: bool | None = None) -> list[dict[str, Any]]:
+        """Mescla ferramentas locais do Zé com ferramentas descobertas via Obsidian MCP e MCPBridge (Modo Faz Tudo)."""
+        fc = self.full_control_mode if include_full_control is None else bool(include_full_control)
+        decls = self.get_builtin_tool_declarations(include_full_control=fc)
         seen_names = {d["name"] for d in decls}
         for mcp_decl in self.mcp_obsidian.list_tool_declarations():
             tname = mcp_decl.get("name")
             if tname and tname not in seen_names:
                 decls.append(mcp_decl)
                 seen_names.add(tname)
+        if fc:
+            for ext_decl in self.mcp_bridge.list_tools():
+                tname = ext_decl.get("name")
+                if tname and tname not in seen_names:
+                    decls.append(ext_decl)
+                    seen_names.add(tname)
         return decls
 
 
@@ -2123,11 +3014,35 @@ _TOOL_DOMAIN_RULES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     ),
     (
         re.compile(
-            r"\b(git|github|commit(?:a|ar)?|push|branch|repositorio|repo|sincroniz(?:a|ar)|"
+            r"\b(git|github|commit(?:a|ar)?|push|branch|repositorio|repo|gitignore|sincroniz(?:a|ar)|"
             r"sub(?:e|ir)\s+(?:o\s+|as\s+)?(?:atualizac(?:ao|oes)|alterac(?:ao|oes)|codigo|projeto|mudancas)|"
-            r"status\s+do\s+projeto|salv(?:a|ar)\s+(?:no\s+)?github|ia[\s-]?hard|cand[ie]?n?\s*vest[ei]?|cand[ie]?n?\s*invest)\b"
+            r"atualiz(?:a|ar)\s+(?:o\s+|no\s+|pro\s+)?(?:repositorio|repo|github)|"
+            r"arquivos?\s+confidenciais?|tir(?:a|ar)\s+(?:o\s+)?\.?env|"
+            r"status\s+do\s+projeto|salv(?:a|ar)\s+(?:no\s+)?github|ia[\s-]?hard|cand[ie]?n?\s*vest[ei]?|cand[ie]?n?\s*invest)\b|(?:^|\s)\.env\b"
         ),
-        ("git_status_project", "git_sync_project"),
+        (
+            "git_status_project",
+            "git_sanitize_secrets",
+            "git_sync_project",
+        ),
+    ),
+    (
+        re.compile(
+            r"\b(clean\s*code|refator\w*|code\s*smell\w*|duplicidad\w*|codigo\s+duplicado|"
+            r"revis(?:a|ar|e|ao)\s+(?:o\s+|de\s+)?codigo|analis(?:a|ar|e)\s+(?:o\s+|de\s+)?codigo|"
+            r"melhor(?:a|ar|e)\s+(?:o\s+)?codigo|limp(?:a|ar|e)\s+(?:o\s+)?codigo|"
+            r"rollback|desfaz(?:er)?\s+(?:a\s+)?(?:ultima\s+)?refator\w*|restaur(?:a|ar|e)\s+(?:o\s+)?backup)\b"
+        ),
+        ("analyze_clean_code", "refactor_clean_code", "rollback_last_refactor"),
+    ),
+    (
+        re.compile(
+            r"\b(whatsapp|whats|zap|wa\.me|contatos?|agenda\s+de\s+contatos|telefon\w*|numero\s+d[eo]|"
+            r"mand(?:a|ar|e)\s+(?:uma\s+)?mensagem|envi(?:a|ar|e)\s+(?:uma\s+)?mensagem|prepar(?:a|ar|e)\s+(?:uma\s+)?mensagem|"
+            r"post(?:a|ar|e|agem)?|public(?:a|ar|que|acao)|legenda|tweet\w*|linkedin|instagram|insta|twitter|rede\s+social|redes\s+sociais)\b|"
+            r"\bno\s+x\b"
+        ),
+        ("whatsapp_prepare_message", "save_contact", "list_contacts", "social_prepare_post"),
     ),
     (
         re.compile(r"\b(powershell|cmd|terminal|shell|prompt|comando|script|ipconfig|ping|winget)\b"),
@@ -2165,7 +3080,11 @@ _TOOL_DOMAIN_RULES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
 )
 
 
-def select_tool_declarations(user_text: str, declarations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def select_tool_declarations(
+    user_text: str,
+    declarations: list[dict[str, Any]],
+    full_control_mode: bool = False,
+) -> list[dict[str, Any]]:
     """Seleciona apenas as ferramentas cujo domínio corresponde à pergunta; retorna [] em conversa pura."""
     if not declarations:
         return []
@@ -2176,6 +3095,9 @@ def select_tool_declarations(user_text: str, declarations: list[dict[str, Any]])
     wanted_names: set[str] = set()
     obsidian_matched = bool(_OBSIDIAN_MCP_DOMAIN_RE.search(norm))
     explicit_web_or_app = bool(_EXPLICIT_WEB_OR_APP_RE.search(norm))
+    git_intent = has_git_intent(user_text)
+    code_intent = has_code_review_intent(user_text)
+    mcp_intent = has_mcp_control_intent(user_text)
 
     for pattern, tool_names in _TOOL_DOMAIN_RULES:
         if pattern.search(norm):
@@ -2188,6 +3110,34 @@ def select_tool_declarations(user_text: str, declarations: list[dict[str, Any]])
             ):
                 continue
             wanted_names.update(tool_names)
+
+    # Prioridade absoluta: intenção de Git/GitHub nunca expõe open_app / start_candivest / open_path
+    if git_intent:
+        wanted_names.update({"git_status_project", "git_sanitize_secrets", "git_sync_project"})
+        wanted_names.difference_update({"open_app", "start_candivest", "open_path"})
+
+    # Prioridade absoluta: análise/refatoração de código e comandos MCP têm precedência sobre open_app
+    if code_intent:
+        wanted_names.add("analyze_clean_code")
+        wanted_names.add("rollback_last_refactor")
+        if full_control_mode:
+            wanted_names.add("refactor_clean_code")
+        wanted_names.difference_update({"open_app", "start_candivest", "open_path"})
+
+    if not full_control_mode:
+        wanted_names.discard("refactor_clean_code")
+        return [
+            d
+            for d in declarations
+            if d.get("name") in wanted_names and not str(d.get("name", "")).startswith("mcp__")
+        ]
+
+    # Modo Faz Tudo ativo: mescla automaticamente as ferramentas MCP externas descobertas
+    ext_mcp_names = [str(d.get("name")) for d in declarations if str(d.get("name", "")).startswith("mcp__")]
+    if ext_mcp_names and (mcp_intent or code_intent or wanted_names):
+        wanted_names.update(ext_mcp_names)
+    if mcp_intent and not explicit_web_or_app:
+        wanted_names.difference_update({"open_app", "start_candivest", "open_path"})
 
     if not wanted_names:
         return []

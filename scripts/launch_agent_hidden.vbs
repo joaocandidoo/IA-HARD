@@ -1,6 +1,6 @@
 Option Explicit
 
-Dim WshShell, wmi, procs, env, projectDir, pythonExe, cmd, rc
+Dim WshShell, wmi, procs, env, projectDir, pythonExe, cmd
 Set WshShell = CreateObject("WScript.Shell")
 Set wmi = GetObject("winmgmts:\\.\root\cimv2")
 Set procs = wmi.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE (Name='python.exe' OR Name='pythonw.exe') AND CommandLine LIKE '%agent.web_server%'")
@@ -19,5 +19,5 @@ env("PYTHONUTF8") = "1"
 env("PYTHONIOENCODING") = "utf-8"
 
 cmd = """" & pythonExe & """ -m agent.web_server"
-rc = WshShell.Run(cmd, 0, True)
-WScript.Quit rc
+WshShell.Run cmd, 0, False
+WScript.Quit 0

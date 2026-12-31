@@ -18,3 +18,13 @@ reports/*.md
 reports/*.json
 .DS_Store
 Thumbs.db
+
+# Blindagem automatica de segredos (Ze Assistant)
+.env.*
+*.pem
+*.key
+*secret*
+*credentials*.json
+*token*.json
+*.sqlite*
+*.db

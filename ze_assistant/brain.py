@@ -23,14 +23,22 @@ from urllib.parse import quote_plus
 import httpx
 
 from .config import ZeConfig
+from .llm_providers import ProviderSpec, get_provider_manager
 from .market_tv import parse_market_intent
-from .tools import APP_ALIASES, ZeToolkit, select_tool_declarations
+from .tools import (
+    APP_ALIASES,
+    ZeToolkit,
+    has_code_refactor_write_intent,
+    has_code_review_intent,
+    has_git_intent,
+    has_mcp_control_intent,
+    select_tool_declarations,
+)
 from .voice_io import is_meaningless_utterance
 
 log = logging.getLogger(__name__)
 
 _GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-_GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 _SYSTEM_PROMPT_CHAT = (
     "Você é o Zé, assistente de voz de ponta no Windows 11. "
@@ -49,7 +57,10 @@ _SYSTEM_PROMPT_TOOLS = (
     "Nunca responda apenas 'consigo', 'sim', 'claro' ou 'posso fazer' sem antes executar a ferramenta "
     "(mesmo em perguntas como 'você consegue abrir o YouTube?', 'pode subir o projeto IA-HARD?' ou 'consegue pesquisar X no YouTube?'). "
     "Use `search_youtube` para pesquisar no YouTube, `open_url` para sites/URLs, `open_app`/`open_path` para apps e pastas, "
-    "`run_shortcut` para mídia/volume, `git_status_project` para status de repositório e `git_sync_project` para salvar e subir alterações no GitHub. "
+    "`run_shortcut` para mídia/volume, `git_status_project` para status de repositório, `git_sanitize_secrets` para remover .env "
+    "e arquivos confidenciais do Git, `git_sync_project` para salvar e subir alterações no GitHub (preservando `commit_message` "
+    "EXATAMENTE como o usuário ditou, sem resumir nem reescrever), `whatsapp_prepare_message`/`save_contact` para WhatsApp em "
+    "modo copiloto e `social_prepare_post` para preparar posts no LinkedIn, Instagram ou X. "
     "1) Para resumir ou salvar 'o que copiei', 'essa conversa' ou 'Ctrl+C' no Obsidian, "
     "chame `ler_clipboard`, sintetize `titulo`, `resumo` e `tags`, e chame `salvar_conversa` com `conteudo_completo='[CLIPBOARD]'`. "
     "2) Para conversas antigas ou notas salvas no Obsidian, chame `buscar_conversas` e depois `ler_conversa` antes de responder. "
@@ -58,6 +69,14 @@ _SYSTEM_PROMPT_TOOLS = (
     "NÃO chame ferramentas de escrita ou salvamento (Obsidian, Git, git_sync_project, eventos ou arquivos) — apenas ignore ou peça confirmação rápida."
 )
 _SYSTEM_PROMPT = _SYSTEM_PROMPT_TOOLS
+
+_SYSTEM_PROMPT_FULL_CONTROL = (
+    _SYSTEM_PROMPT_TOOLS
+    + " 5) MODO FAZ TUDO ATIVO: você pode encadear múltiplos passos usando ferramentas nativas, "
+    "`analyze_clean_code`, `refactor_clean_code`, `rollback_last_refactor` e ferramentas MCP externas (`mcp__*`, "
+    "como print de tela, gravação, mouse e teclado). Ao refatorar código, sempre valide o resultado e informe "
+    "de forma direta o que foi feito."
+)
 
 _WEEKDAYS_PT: tuple[str, ...] = (
     "segunda-feira",
@@ -151,7 +170,11 @@ _MUTATING_TOOLS: frozenset[str] = frozenset(
         "open_url",
         "search_youtube",
         "run_shortcut",
+        "git_sanitize_secrets",
         "git_sync_project",
+        "save_contact",
+        "whatsapp_prepare_message",
+        "social_prepare_post",
         "focus_window",
         "close_app",
         "write_text_file",
@@ -160,6 +183,8 @@ _MUTATING_TOOLS: frozenset[str] = frozenset(
         "obsidian_write_note",
         "ler_clipboard",
         "salvar_conversa",
+        "refactor_clean_code",
+        "rollback_last_refactor",
     }
 )
 
@@ -355,7 +380,15 @@ def _try_fast_tool_synthesis(calls_and_results: list[tuple[str, dict[str, Any]]]
         "destravar_pc",
         "search_youtube",
         "git_status_project",
+        "git_sanitize_secrets",
         "git_sync_project",
+        "save_contact",
+        "list_contacts",
+        "whatsapp_prepare_message",
+        "social_prepare_post",
+        "analyze_clean_code",
+        "refactor_clean_code",
+        "rollback_last_refactor",
     } and res.get("spoken_text"):
         return str(res["spoken_text"])
     if fname == "encerrar_processo":
@@ -386,6 +419,36 @@ def _try_fast_tool_synthesis(calls_and_results: list[tuple[str, dict[str, Any]]]
     if fname == "set_thermal_profile":
         return f"Perfil térmico alterado para {res.get('profile')}."
     return None
+
+
+_RAW_COMMIT_MSG_RE = re.compile(
+    r"(?i)\b(?:com\s+(?:a\s+|o\s+)?(?:frase(?:\s+de\s+commit)?|mensagem(?:\s+de\s+commit)?|texto|descri[cç][aã]o|commit)|"
+    r"mensagem\s+de\s+commit|frase\s+de\s+commit)\s*[:=-]?\s*(.+)$"
+)
+
+
+def _extract_raw_commit_message(raw_text: str) -> tuple[str, str]:
+    """Separa o comando base e extrai a mensagem de commit EXATA ditada pelo usuário (com acentos e maiúsculas)."""
+    cleaned_raw = re.sub(r"[\r\n]+", " ", (raw_text or "")).strip()
+    m = _RAW_COMMIT_MSG_RE.search(cleaned_raw)
+    if not m:
+        return cleaned_raw, ""
+    head = cleaned_raw[: m.start()].strip()
+    msg = m.group(1).strip()
+    if len(msg) >= 2 and ((msg[0] == '"' and msg[-1] == '"') or (msg[0] == "'" and msg[-1] == "'")):
+        msg = msg[1:-1].strip()
+    return head, msg
+
+
+def _clean_git_project_token(raw_proj: str) -> str:
+    proj = (raw_proj or "").strip(" ?!.,;:-'\"")
+    proj = re.sub(
+        r"\s+(?:pro|para\s+o|no|do|da|na|em)\s+(?:github|git|repositorio|repo)$",
+        "",
+        proj,
+    ).strip()
+    proj = re.sub(r"^(?:projeto|repositorio|repo)\s+(?:do\s+|da\s+)?", "", proj).strip()
+    return proj
 
 
 @dataclass
@@ -449,8 +512,11 @@ class DailyQuotaLimiter:
             self._state["llm_calls"] = int(self._state.get("llm_calls", 0)) + 1
             if provider == "gemini":
                 self._state["gemini_calls"] = int(self._state.get("gemini_calls", 0)) + 1
-            elif provider == "groq_fallback":
+            elif provider in {"groq", "groq_fallback"}:
                 self._state["groq_fallback_calls"] = int(self._state.get("groq_fallback_calls", 0)) + 1
+            by_prov = dict(self._state.get("by_provider") or {})
+            by_prov[provider] = int(by_prov.get(provider, 0)) + 1
+            self._state["by_provider"] = by_prov
             self._save()
 
     def record_local_call(self) -> None:
@@ -486,12 +552,53 @@ class ZeBrain:
         self._history: deque[dict[str, str]] = deque(maxlen=max_turns * 2)
         self._history_ttl_sec: int = getattr(config, "history_ttl_sec", 300)
         self._last_llm_ts: float = 0.0
-        self._provider_cooldown_until: dict[str, float] = {"gemini": 0.0, "groq": 0.0}
+        self.providers = get_provider_manager(config)
         self._cache_ttl_sec: int = getattr(config, "cache_ttl_sec", 180)
         self._cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._cache_lock = threading.Lock()
         self._client = httpx.Client(timeout=25.0)
-        self._tool_decls = toolkit.get_tool_declarations()
+        self.full_control_mode: bool = False
+        self._abort_event = threading.Event()
+        self._tool_decls = toolkit.get_tool_declarations(include_full_control=False)
+
+    def enable_full_control_mode(self) -> dict[str, Any]:
+        """Ativa o Modo Faz Tudo, conecta os servidores MCP configurados e atualiza as ferramentas."""
+        self._abort_event.clear()
+        self.full_control_mode = True
+        res = self.toolkit.set_full_control_mode(True)
+        self._tool_decls = self.toolkit.get_tool_declarations(include_full_control=True)
+        return res
+
+    def disable_full_control_mode(self) -> dict[str, Any]:
+        """Desativa o Modo Faz Tudo, aborta ações pendentes e encerra os servidores MCP."""
+        self._abort_event.set()
+        self.full_control_mode = False
+        res = self.toolkit.set_full_control_mode(False)
+        self._tool_decls = self.toolkit.get_tool_declarations(include_full_control=False)
+        return res
+
+    def abort_current_action(self) -> dict[str, Any]:
+        """Interrompe imediatamente ações multi-passo ou chamadas MCP em andamento."""
+        self._abort_event.set()
+        if hasattr(self.toolkit, "abort_current_action"):
+            self.toolkit.abort_current_action()
+        return {"ok": True, "aborted": True}
+
+    def get_mcp_status(self) -> dict[str, Any]:
+        if hasattr(self.toolkit, "mcp_bridge"):
+            st = self.toolkit.mcp_bridge.get_status()
+            st["full_control_mode"] = self.full_control_mode
+            return st
+        return {"ok": True, "active": False, "full_control_mode": self.full_control_mode, "tool_count": 0}
+
+    def get_available_models(self, only_configured: bool = False) -> list[dict[str, Any]]:
+        return self.providers.get_available_models(only_configured=only_configured)
+
+    def get_active_model(self) -> dict[str, Any]:
+        return self.providers.get_active_model()
+
+    def set_active_model(self, provider: str, model: str | None = None, persist: bool = False) -> dict[str, Any]:
+        return self.providers.set_active_model(provider=provider, model=model, persist=persist)
 
     def _prune_expired_history(self) -> None:
         if self._last_llm_ts > 0.0 and (time.monotonic() - self._last_llm_ts) > self._history_ttl_sec:
@@ -541,6 +648,9 @@ class ZeBrain:
         text = (user_text or "").strip()
         if not text:
             return BrainReply(text="", route="local")
+        self._abort_event.clear()
+        if hasattr(self.toolkit, "reset_abort"):
+            self.toolkit.reset_abort()
 
         # NÍVEL 1: Comandos rápidos locais (0 LLM)
         local_reply = self._try_local_route(text)
@@ -575,7 +685,7 @@ class ZeBrain:
 
         self._prune_expired_history()
         reply, cacheable = self._call_llm_with_fallback(text)
-        if reply.route in {"gemini", "groq_fallback"} and reply.text:
+        if reply.route not in {"local", "cache", "quota_blocked", "error"} and reply.text:
             self._append_history(text, reply.text)
             if cacheable:
                 self._put_cached_reply(text, reply.text)
@@ -869,10 +979,92 @@ class ZeBrain:
                 route="local",
             )
 
-        # Iniciar Candivest / Candinvest (0 LLM)
-        if (
+        # PRIORIDADE ABSOLUTA: Dev & GitHub (status, blindagem de .env e sync SEMPRE antes de abrir apps/Candivest)
+        n_action = _strip_polite_wrappers(n_clean)
+        git_intent = has_git_intent(raw_text)
+        code_intent = has_code_review_intent(raw_text)
+        code_write_intent = has_code_refactor_write_intent(raw_text)
+        mcp_intent = has_mcp_control_intent(raw_text)
+
+        # Rollback imediato da última refatoração Clean Code (funciona sempre, 0 LLM)
+        if re.search(
+            r"\b(rollback(?:\s+da\s+refator\w*)?|desfaz(?:er)?\s+(?:a\s+)?(?:ultima\s+)?refator\w*|"
+            r"restaur(?:a|ar|e)\s+(?:o\s+)?(?:ultimo\s+)?backup\s+d[eo]\s+codigo)\b",
+            n_action,
+        ):
+            res = self.toolkit.rollback_last_refactor()
+            return BrainReply(
+                text=res.get("spoken_text") or res.get("error") or "Não foi possível desfazer a última refatoração.",
+                route="local",
+            )
+
+        # Guarda do Modo Faz Tudo: avisa diretamente quando desligado em pedidos de controle MCP ou edição de código
+        if not self.full_control_mode and (code_write_intent or mcp_intent):
+            return BrainReply(
+                text=(
+                    "Essa ação exige controle ativo do PC ou edição de código. "
+                    "Ative primeiro o botão Modo Faz Tudo no painel do Zé e tente novamente."
+                ),
+                route="local",
+            )
+
+        if git_intent:
+            m_git_sanitize = re.match(
+                r"^(?:tir(?:a|ar|e)|remov(?:e|er|a)|limp(?:a|ar|e)|apag(?:a|ar|ue)|blind(?:a|ar|e)|proteg(?:e|er|a))\s+"
+                r"(?:o\s+|os\s+|as\s+)?(?:\.?env(?:\s+e\s+arquivos?\s+confidenciais?)?|arquivos?\s+confidenciais?|segredos?)"
+                r"(?:\s+do\s+(?:github|git|repositorio|repo))?"
+                r"\s+(?:do\s+projeto\s+|do\s+repositorio\s+|do\s+repo\s+|do\s+|da\s+|no\s+|de\s+)([a-z0-9][a-z0-9._\-\s]{1,40})$",
+                n_action,
+            )
+            if m_git_sanitize:
+                proj = _clean_git_project_token(m_git_sanitize.group(1))
+                if proj:
+                    res = self.toolkit.git_sanitize_secrets(proj)
+                    return BrainReply(
+                        text=res.get("spoken_text") or res.get("error") or f"Não consegui blindar o projeto {proj}.",
+                        route="local",
+                    )
+
+            m_git_status = re.match(
+                r"^(?:(?:ve|ver|mostra|mostrar|checa|checar|verifica|verificar|qual(?:\s+o)?)\s+)?(?:o\s+)?"
+                r"(?:git\s+)?status\s+(?:do\s+projeto\s+|do\s+repositorio\s+|do\s+repo\s+|do\s+|da\s+)?([a-z0-9][a-z0-9._\-\s]{1,40})$",
+                n_action,
+            )
+            if m_git_status and not re.search(r"\b(pc|computador|notebook|sistema|hardware)\b", m_git_status.group(1)):
+                proj = _clean_git_project_token(m_git_status.group(1))
+                if proj:
+                    res = self.toolkit.git_status_project(proj)
+                    return BrainReply(
+                        text=res.get("spoken_text") or res.get("error") or f"Não consegui verificar o projeto {proj}.",
+                        route="local",
+                    )
+
+            head_raw, exact_commit_msg = _extract_raw_commit_message(raw_text)
+            head_action = _strip_polite_wrappers(_norm(head_raw).strip(" ?!.,;:-'\""))
+            m_git_sync = re.match(
+                r"^(?:sobe|subir|atualiza|atualizar|sincroniza|sincronizar|salva\s+e\s+sobe|salvar\s+e\s+subir|"
+                r"salva\s+no\s+github|salvar\s+no\s+github|commita(?:\s+e\s+sobe)?|commitar(?:\s+e\s+subir)?|"
+                r"faz\s+commit(?:\s+e\s+push)?|faz\s+push(?:\s+do|\s+no)?|d[aá]\s+push(?:\s+no|\s+do)?|manda|mandar|envia|enviar)\s+"
+                r"(?:as\s+atualizacoes\s+do\s+|as\s+alteracoes\s+do\s+|as\s+mudancas\s+do\s+|"
+                r"o\s+repositorio\s+do\s+|o\s+repositorio\s+|repositorio\s+do\s+|repositorio\s+|"
+                r"o\s+projeto\s+|projeto\s+|o\s+repo\s+|repo\s+|o\s+|a\s+)?"
+                r"([a-z0-9][a-z0-9._\-\s]{1,45}?)"
+                r"(?:\s+(?:pro|para\s+o|no|do|em)\s+(?:github|git|repositorio|repo))?$",
+                head_action,
+            )
+            if m_git_sync:
+                proj = _clean_git_project_token(m_git_sync.group(1))
+                if proj:
+                    res = self.toolkit.git_sync_project(proj, commit_message=exact_commit_msg)
+                    return BrainReply(
+                        text=res.get("spoken_text") or res.get("error") or f"Não consegui sincronizar o projeto {proj}.",
+                        route="local",
+                    )
+
+        # Iniciar Candivest / Candinvest (0 LLM — nunca dispara se houver intenção de Git/GitHub/subir)
+        if not git_intent and (
             re.search(
-                r"\b(inicia|iniciar|abre|abrir|roda|rodar|executa|executar|sobe|subir|liga|ligar|carrega|carregar|lanca|lancar|comeca|comecar)\b.*\b(cand[ie]?n?\s*vest[ei]?|cand[ie]?n?\s*invest)\b",
+                r"\b(inicia|iniciar|abre|abrir|roda|rodar|executa|executar|liga|ligar|carrega|carregar|lanca|lancar|comeca|comecar)\b.*\b(cand[ie]?n?\s*vest[ei]?|cand[ie]?n?\s*invest)\b",
                 n_clean,
             )
             or re.fullmatch(r"(?:o\s+)?(?:cand[ie]?n?\s*vest[ei]?|cand[ie]?n?\s*invest)", n_clean)
@@ -889,7 +1081,6 @@ class ZeBrain:
             )
 
         # Ações diretas no YouTube (antes dos atalhos de mídia para não confundir "toca X no youtube" com play/pause)
-        n_action = _strip_polite_wrappers(n_clean)
         yt_match = _match_local_youtube_action(n_action)
         if yt_match is not None:
             yt_url, yt_spoken = yt_match
@@ -897,44 +1088,6 @@ class ZeBrain:
             if res.get("ok"):
                 return BrainReply(text=yt_spoken, route="local")
             return BrainReply(text=res.get("error") or "Não consegui abrir o YouTube.", route="local")
-
-        # Dev & GitHub (status e sincronização direta de projetos no Desktop)
-        m_git_status = re.match(
-            r"^(?:(?:ve|ver|mostra|mostrar|checa|checar|verifica|verificar|qual(?:\s+o)?)\s+)?(?:o\s+)?"
-            r"(?:git\s+)?status\s+(?:do\s+projeto\s+|do\s+repositorio\s+|do\s+repo\s+|do\s+|da\s+)?([a-z0-9][a-z0-9._\-\s]{1,40})$",
-            n_action,
-        )
-        if m_git_status and not re.search(r"\b(pc|computador|notebook|sistema|hardware)\b", m_git_status.group(1)):
-            proj = m_git_status.group(1).strip()
-            res = self.toolkit.git_status_project(proj)
-            return BrainReply(
-                text=res.get("spoken_text") or res.get("error") or f"Não consegui verificar o projeto {proj}.",
-                route="local",
-            )
-
-        m_git_sync = re.match(
-            r"^(?:sobe|subir|sincroniza|sincronizar|salva\s+e\s+sobe|salvar\s+e\s+subir|commita\s+e\s+sobe|faz\s+push(?:\s+do)?|d[aá]\s+push(?:\s+no)?)\s+"
-            r"(?:as\s+atualizacoes\s+do\s+|as\s+alteracoes\s+do\s+|o\s+projeto\s+|o\s+repositorio\s+|o\s+repo\s+|o\s+|a\s+)?"
-            r"([a-z0-9][a-z0-9._\-\s]{1,40}?)"
-            r"(?:\s+(?:pro|para\s+o|no)\s+github)?"
-            r"(?:\s+(?:com\s+(?:a\s+)?mensagem|mensagem)\s+(.+))?$",
-            n_action,
-        )
-        if m_git_sync and (
-            "github" in n_action
-            or "projeto" in n_action
-            or "repositorio" in n_action
-            or "push" in n_action
-            or "commit" in n_action
-            or "sincroniz" in n_action
-        ):
-            proj = m_git_sync.group(1).strip()
-            commit_msg = (m_git_sync.group(2) or "").strip()
-            res = self.toolkit.git_sync_project(proj, commit_message=commit_msg)
-            return BrainReply(
-                text=res.get("spoken_text") or res.get("error") or f"Não consegui sincronizar o projeto {proj}.",
-                route="local",
-            )
 
         # Atalhos de mídia e sistema (0 LLM)
         if re.search(r"\b(troca|trocar|pula|pular|passa|passar|muda|mudar|proxima)\b.*\b(musica|faixa|som)\b|\b(proxima musica|pula essa)\b", n_clean) or n_clean == "proxima":
@@ -989,13 +1142,24 @@ class ZeBrain:
                 return BrainReply(text=res.get("spoken_text") or f"Pesquisando {term} no navegador.", route="local")
             return BrainReply(text=res.get("error") or f"Não consegui pesquisar {term}.", route="local")
 
-        # Abrir sites, pastas/Explorador ou programas/aplicativos instalados (0 LLM)
-        m_open = re.match(
-            r"^(?:abre|abrir|abra|inicia|iniciar|executa|executar|roda|rodar|acessa|acessar|entra|entrar)\s+"
-            r"(?:o\s+|a\s+|os\s+|as\s+|no\s+|na\s+)?(.+)$",
-            n_action,
+        # Abrir sites, pastas/Explorador ou programas/aplicativos instalados (0 LLM — nunca intercepta Git, código, MCP nem copiloto social)
+        m_open = (
+            re.match(
+                r"^(?:abre|abrir|abra|inicia|iniciar|executa|executar|roda|rodar|acessa|acessar|entra|entrar)\s+"
+                r"(?:o\s+|a\s+|os\s+|as\s+|no\s+|na\s+)?(.+)$",
+                n_action,
+            )
+            if not (git_intent or code_intent or mcp_intent)
+            else None
         )
-        if m_open and not re.search(r"\be\s+(?:escrev|anot|le|ler|resum|apag|cri|pesquis)\w*", m_open.group(1)):
+        if (
+            m_open
+            and not re.search(
+                r"\be\s+(?:escrev|anot|le|ler|resum|apag|cri|pesquis|mand|envi|post|public|prepar)\w*|"
+                r"\b(?:para\s+(?:mandar|enviar|postar|publicar)|com\s+(?:a\s+)?mensagem)\b",
+                m_open.group(1),
+            )
+        ):
             raw_target = m_open.group(1).strip()
 
             # Não interceptar leitura/edição de notas do Obsidian (mas permitir "abre o obsidian")
@@ -1110,61 +1274,79 @@ class ZeBrain:
         return None
 
     # ------------------------------------------------------------------
-    # NÍVEL 2: Fallback automático bidirecional (Gemini <-> Groq)
+    # NÍVEL 2: Multi-IA plugável com fallback automático (429 / rede / 5xx)
     # ------------------------------------------------------------------
-    def _ordered_llm_providers(self) -> list[str]:
-        """Define ordem de tentativa (Groq <-> Gemini), respeitando preferência e cooldown de 429."""
-        preferred = str(
-            getattr(self.config, "llm_provider", "") or getattr(self.config, "primary_provider", "") or "gemini"
-        ).strip().lower()
-        base_order = ["groq", "gemini"] if preferred.startswith("groq") else ["gemini", "groq"]
-
-        configured: list[str] = []
-        for prov in base_order:
-            if prov == "gemini" and self.config.gemini_api_key:
-                configured.append("gemini")
-            elif prov == "groq" and self.config.groq_api_key:
-                configured.append("groq")
-
-        if len(configured) <= 1:
-            return configured
-
-        now = time.monotonic()
-        ready = [p for p in configured if now >= self._provider_cooldown_until.get(p, 0.0)]
-        cooling = [p for p in configured if p not in ready]
-        return ready + cooling
-
     def _call_llm_with_fallback(self, user_text: str) -> tuple[BrainReply, bool]:
-        selected_tools = select_tool_declarations(user_text, self._tool_decls)
-        providers = self._ordered_llm_providers()
-        if not providers:
+        self._tool_decls = self.toolkit.get_tool_declarations(include_full_control=self.full_control_mode)
+        selected_tools = list(
+            select_tool_declarations(
+                user_text,
+                self._tool_decls,
+                full_control_mode=self.full_control_mode,
+            )
+        )
+        if self.full_control_mode:
+            seen_names = {str(t.get("name") or "") for t in selected_tools}
+            mcp_decls: list[dict[str, Any]] = []
+            if hasattr(self.toolkit, "mcp_bridge"):
+                try:
+                    mcp_decls.extend(self.toolkit.mcp_bridge.list_tools())
+                except Exception:
+                    log.debug("Falha ao listar ferramentas do MCPBridgeManager", exc_info=True)
+            for decl in self._tool_decls:
+                if str(decl.get("name") or "").startswith("mcp__"):
+                    mcp_decls.append(decl)
+            for decl in mcp_decls:
+                dname = str(decl.get("name") or "")
+                if dname and dname not in seen_names:
+                    selected_tools.append(decl)
+                    seen_names.add(dname)
+        candidates = self.providers.get_ordered_candidates()
+        if not candidates:
             return (
                 BrainReply(
-                    text="Nenhuma chave de IA na nuvem está configurada. Configure GEMINI_API_KEY ou GROQ_API_KEY.",
+                    text=(
+                        "Nenhuma chave de IA na nuvem está configurada no .env. "
+                        "Configure GEMINI_API_KEY, GROQ_API_KEY, OPENAI_API_KEY, DEEPSEEK_API_KEY ou OPENROUTER_API_KEY."
+                    ),
                     route="error",
                 ),
                 False,
             )
 
+        active_pid = self.providers.get_active_model().get("provider")
         errors: list[str] = []
-        for idx, provider in enumerate(providers):
-            has_next = idx + 1 < len(providers)
-            next_name = providers[idx + 1] if has_next else ""
+
+        for idx, (spec, model_id, api_key) in enumerate(candidates):
+            provider = spec.provider_id
+            has_next = idx + 1 < len(candidates)
+            next_name = candidates[idx + 1][0].provider_id if has_next else ""
             try:
-                if provider == "gemini":
-                    answer, cacheable = self._run_gemini_loop(user_text, selected_tools)
-                    route = "gemini"
+                if spec.protocol == "gemini":
+                    answer, cacheable = self._run_gemini_loop(
+                        user_text, selected_tools, model_id=model_id, api_key=api_key
+                    )
                 else:
-                    answer, cacheable = self._run_groq_loop(user_text, selected_tools)
+                    answer, cacheable = self._run_openai_compat_loop(
+                        spec=spec,
+                        model_id=model_id,
+                        api_key=api_key,
+                        user_text=user_text,
+                        selected_tools=selected_tools,
+                    )
+
+                self.providers.clear_cooldown(provider)
+                if provider == "groq" and active_pid != "groq":
                     route = "groq_fallback"
-                self._provider_cooldown_until[provider] = 0.0
+                else:
+                    route = provider
                 self.quota.record_llm_call(route)
                 return BrainReply(text=_clean_for_speech(answer), route=route), cacheable
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 errors.append(f"{provider} HTTP {status}")
                 if status == 429:
-                    self._provider_cooldown_until[provider] = time.monotonic() + 60.0
+                    self.providers.mark_rate_limited(provider, cooldown_sec=60.0)
                 if has_next and status in {408, 429, 500, 502, 503, 504}:
                     log.warning("%s retornou HTTP %s — acionando fallback automático para %s.", provider, status, next_name)
                 else:
@@ -1184,22 +1366,38 @@ class ZeBrain:
             False,
         )
 
-    def _run_gemini_loop(self, user_text: str, selected_tools: list[dict[str, Any]]) -> tuple[str, bool]:
-        url = f"{_GEMINI_BASE_URL}/{self.config.gemini_model}:generateContent"
+    def _run_gemini_loop(
+        self,
+        user_text: str,
+        selected_tools: list[dict[str, Any]],
+        model_id: str | None = None,
+        api_key: str | None = None,
+    ) -> tuple[str, bool]:
+        chosen_model = model_id or self.config.gemini_model
+        chosen_key = api_key or self.config.gemini_api_key
+        url = f"{_GEMINI_BASE_URL}/{chosen_model}:generateContent"
         headers = {
-            "x-goog-api-key": self.config.gemini_api_key,
+            "x-goog-api-key": chosen_key,
             "Content-Type": "application/json",
         }
         base_max_tokens = getattr(self.config, "max_output_tokens", 200)
-        has_mcp_tools = any(t.get("name") in _MCP_LONG_ARG_TOOLS for t in selected_tools)
-        max_tokens = max(base_max_tokens, 1500) if has_mcp_tools else base_max_tokens
-        sys_prompt = _SYSTEM_PROMPT_TOOLS if selected_tools else _SYSTEM_PROMPT_CHAT
+        has_mcp_tools = any(
+            t.get("name") in _MCP_LONG_ARG_TOOLS or str(t.get("name", "")).startswith("mcp__")
+            for t in selected_tools
+        )
+        max_tokens = max(base_max_tokens, 1500) if (has_mcp_tools or self.full_control_mode) else base_max_tokens
+        if not selected_tools:
+            sys_prompt = _SYSTEM_PROMPT_CHAT
+        elif self.full_control_mode:
+            sys_prompt = _SYSTEM_PROMPT_FULL_CONTROL
+        else:
+            sys_prompt = _SYSTEM_PROMPT_TOOLS
 
         gen_config: dict[str, Any] = {
             "temperature": 0.3,
             "maxOutputTokens": max_tokens,
         }
-        if "gemini-2.5-flash" in self.config.gemini_model.lower():
+        if "gemini-2.5-flash" in chosen_model.lower():
             gen_config["thinkingConfig"] = {"thinkingBudget": 0}
 
         contents: list[dict[str, Any]] = []
@@ -1209,7 +1407,10 @@ class ZeBrain:
         contents.append({"role": "user", "parts": [{"text": user_text}]})
 
         cacheable = True
-        for _step in range(5):
+        max_steps = 8 if self.full_control_mode else 5
+        for _step in range(max_steps):
+            if self._abort_event.is_set():
+                return "Ação interrompida a pedido do usuário.", False
             payload: dict[str, Any] = {
                 "systemInstruction": {"parts": [{"text": sys_prompt}]},
                 "contents": contents,
@@ -1237,13 +1438,15 @@ class ZeBrain:
             calls_and_results: list[tuple[str, dict[str, Any]]] = []
             response_parts = []
             for call in fn_calls:
+                if self._abort_event.is_set():
+                    return "Ação interrompida a pedido do usuário.", False
                 fname = str(call.get("name") or "")
                 fargs = call.get("args") or {}
-                if fname in _MUTATING_TOOLS:
+                if fname in _MUTATING_TOOLS or fname.startswith("mcp__"):
                     cacheable = False
                 if fname in _CACHE_INVALIDATING_TOOLS:
                     self._clear_cache()
-                result = self.toolkit.execute(fname, fargs)
+                result = self._execute_tool_with_mcp_fallback(fname, fargs)
                 calls_and_results.append((fname, result))
                 response_parts.append(
                     {
@@ -1254,24 +1457,41 @@ class ZeBrain:
                     }
                 )
 
-            fast_reply = _try_fast_tool_synthesis(calls_and_results)
-            if fast_reply is not None:
-                return fast_reply, cacheable
+            if not self.full_control_mode:
+                fast_reply = _try_fast_tool_synthesis(calls_and_results)
+                if fast_reply is not None:
+                    return fast_reply, cacheable
 
             contents.append({"role": "model", "parts": parts})
             contents.append({"role": "user", "parts": response_parts})
 
         return "Concluí as ações solicitadas.", False
 
-    def _run_groq_loop(self, user_text: str, selected_tools: list[dict[str, Any]]) -> tuple[str, bool]:
-        headers = {
-            "Authorization": f"Bearer {self.config.groq_api_key}",
+    def _run_openai_compat_loop(
+        self,
+        spec: ProviderSpec,
+        model_id: str,
+        api_key: str,
+        user_text: str,
+        selected_tools: list[dict[str, Any]],
+    ) -> tuple[str, bool]:
+        headers: dict[str, str] = {
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            **dict(spec.extra_headers),
         }
         base_max_tokens = getattr(self.config, "max_output_tokens", 200)
-        has_mcp_tools = any(t.get("name") in _MCP_LONG_ARG_TOOLS for t in selected_tools)
-        max_tokens = max(base_max_tokens, 1500) if has_mcp_tools else base_max_tokens
-        sys_prompt = _SYSTEM_PROMPT_TOOLS if selected_tools else _SYSTEM_PROMPT_CHAT
+        has_mcp_tools = any(
+            t.get("name") in _MCP_LONG_ARG_TOOLS or str(t.get("name", "")).startswith("mcp__")
+            for t in selected_tools
+        )
+        max_tokens = max(base_max_tokens, 1500) if (has_mcp_tools or self.full_control_mode) else base_max_tokens
+        if not selected_tools:
+            sys_prompt = _SYSTEM_PROMPT_CHAT
+        elif self.full_control_mode:
+            sys_prompt = _SYSTEM_PROMPT_FULL_CONTROL
+        else:
+            sys_prompt = _SYSTEM_PROMPT_TOOLS
         openai_tools = [
             {
                 "type": "function",
@@ -1288,19 +1508,26 @@ class ZeBrain:
         messages.extend(self._history)
         messages.append({"role": "user", "content": user_text})
 
+        is_reasoning_model = model_id.lower().startswith(("o1", "o3", "o4", "gpt-5"))
         cacheable = True
-        for _step in range(5):
+        max_steps = 8 if self.full_control_mode else 5
+        for _step in range(max_steps):
+            if self._abort_event.is_set():
+                return "Ação interrompida a pedido do usuário.", False
             payload: dict[str, Any] = {
-                "model": self.config.groq_model,
+                "model": model_id,
                 "messages": messages,
-                "temperature": 0.3,
-                "max_tokens": max_tokens,
             }
+            if is_reasoning_model:
+                payload["max_completion_tokens"] = max_tokens
+            else:
+                payload["temperature"] = 0.3
+                payload["max_tokens"] = max_tokens
             if openai_tools:
                 payload["tools"] = openai_tools
                 payload["tool_choice"] = "auto"
 
-            resp = self._client.post(_GROQ_CHAT_URL, headers=headers, json=payload)
+            resp = self._client.post(spec.chat_url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
 
@@ -1312,6 +1539,8 @@ class ZeBrain:
             calls_and_results: list[tuple[str, dict[str, Any]]] = []
             tool_messages: list[dict[str, Any]] = []
             for tc in tool_calls:
+                if self._abort_event.is_set():
+                    return "Ação interrompida a pedido do usuário.", False
                 fn = tc.get("function") or {}
                 fname = str(fn.get("name") or "")
                 raw_args = fn.get("arguments") or "{}"
@@ -1319,11 +1548,11 @@ class ZeBrain:
                     fargs = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                 except json.JSONDecodeError:
                     fargs = {}
-                if fname in _MUTATING_TOOLS:
+                if fname in _MUTATING_TOOLS or fname.startswith("mcp__"):
                     cacheable = False
                 if fname in _CACHE_INVALIDATING_TOOLS:
                     self._clear_cache()
-                result = self.toolkit.execute(fname, fargs)
+                result = self._execute_tool_with_mcp_fallback(fname, fargs)
                 calls_and_results.append((fname, result))
                 tool_messages.append(
                     {
@@ -1334,14 +1563,34 @@ class ZeBrain:
                     }
                 )
 
-            fast_reply = _try_fast_tool_synthesis(calls_and_results)
-            if fast_reply is not None:
-                return fast_reply, cacheable
+            if not self.full_control_mode:
+                fast_reply = _try_fast_tool_synthesis(calls_and_results)
+                if fast_reply is not None:
+                    return fast_reply, cacheable
 
             messages.append(msg)
             messages.extend(tool_messages)
 
         return "Concluí as ações solicitadas.", False
+
+    def _execute_tool_with_mcp_fallback(self, fname: str, fargs: dict[str, Any]) -> dict[str, Any]:
+        result = self.toolkit.execute(fname, fargs)
+        if (
+            fname.startswith("mcp__")
+            and not result.get("ok")
+            and not result.get("cancelled")
+            and hasattr(self.toolkit, "mcp_bridge")
+            and self.toolkit.mcp_bridge.has_tool(fname)
+            and "desconhecida" in str(result.get("error") or "").lower()
+        ):
+            return self.toolkit.mcp_bridge.call_tool(fname, fargs, abort_flag=self._abort_event)
+        return result
+
+    def _run_groq_loop(self, user_text: str, selected_tools: list[dict[str, Any]]) -> tuple[str, bool]:
+        spec = self.providers.get_spec("groq")
+        model_id = self.providers.get_provider_model("groq") or self.config.groq_model
+        api_key = self.providers.get_api_key("groq") or self.config.groq_api_key
+        return self._run_openai_compat_loop(spec, model_id, api_key, user_text, selected_tools)
 
     def close(self) -> None:
         self._client.close()

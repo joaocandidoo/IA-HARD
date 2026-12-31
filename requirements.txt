@@ -17,3 +17,8 @@ yfinance>=0.2.50
 # Integração MCP (Obsidian Historico-IA via FastMCP stdio) + Clipboard do Windows
 mcp>=1.2.0
 pyperclip>=1.9.0
+
+# Painel Desktop nativo + Bandeja do Windows (leve para 8 GB RAM)
+customtkinter>=5.2.2
+pystray>=0.19.5
+pillow>=10.0.0

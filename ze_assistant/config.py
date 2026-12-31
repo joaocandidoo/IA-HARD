@@ -105,6 +105,15 @@ class ZeConfig:
     wake_engine: str = "vosk"
     stt_engine: str = "auto"
     vosk_model_path: Path = DEFAULT_VOSK_MODEL_PATH
+    openai_api_key: str = ""
+    deepseek_api_key: str = ""
+    openrouter_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
+    deepseek_model: str = "deepseek-chat"
+    openrouter_model: str = "openai/gpt-4o-mini"
+    active_provider: str = "gemini"
+    active_model: str = ""
+    env_path: Path = ENV_PATH
 
 
 def load_ze_config(env_path: Path = ENV_PATH) -> ZeConfig:
@@ -183,4 +192,13 @@ def load_ze_config(env_path: Path = ENV_PATH) -> ZeConfig:
         wake_engine=wake_engine,
         stt_engine=stt_engine,
         vosk_model_path=vosk_model_path,
+        openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+        deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
+        openrouter_api_key=os.getenv("OPENROUTER_API_KEY", "").strip(),
+        openai_model=os.getenv("ZE_OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
+        deepseek_model=os.getenv("ZE_DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat",
+        openrouter_model=os.getenv("ZE_OPENROUTER_MODEL", "openai/gpt-4o-mini").strip() or "openai/gpt-4o-mini",
+        active_provider=os.getenv("ZE_ACTIVE_PROVIDER", "gemini").strip().lower() or "gemini",
+        active_model=os.getenv("ZE_ACTIVE_MODEL", "").strip(),
+        env_path=env_path,
     )

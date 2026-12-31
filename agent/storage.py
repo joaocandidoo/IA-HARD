@@ -171,18 +171,22 @@ class AgentStorage:
     @contextlib.contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=FULL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        # Sobrescreve páginas apagadas com zeros e mantém temporários só na RAM
-        conn.execute("PRAGMA secure_delete=ON;")
-        conn.execute("PRAGMA temp_store=MEMORY;")
         try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=10000;")
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            # Sobrescreve páginas apagadas com zeros e mantém temporários só na RAM
+            conn.execute("PRAGMA secure_delete=ON;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
             yield conn
             conn.commit()
         except Exception:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
             raise
         finally:
             conn.close()
@@ -312,14 +316,25 @@ class AgentStorage:
 
         placeholders = ", ".join("?" for _ in cols)
         col_list = ", ".join(cols)
-        with self._lock, self._connect() as conn:
-            cur = conn.execute(f"INSERT INTO {table} ({col_list}) VALUES ({placeholders})", vals)
-            if retain_limit is not None:
-                conn.execute(
-                    f"DELETE FROM {table} WHERE id NOT IN (SELECT id FROM {table} ORDER BY id DESC LIMIT ?)",
-                    (retain_limit,),
-                )
-            return int(cur.lastrowid)
+        last_exc: sqlite3.OperationalError | None = None
+        for attempt in range(3):
+            try:
+                with self._lock, self._connect() as conn:
+                    cur = conn.execute(f"INSERT INTO {table} ({col_list}) VALUES ({placeholders})", vals)
+                    if retain_limit is not None:
+                        conn.execute(
+                            f"DELETE FROM {table} WHERE id NOT IN (SELECT id FROM {table} ORDER BY id DESC LIMIT ?)",
+                            (retain_limit,),
+                        )
+                    return int(cur.lastrowid)
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc).lower() and attempt < 2:
+                    last_exc = exc
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
     def _decrypt_row(self, row: sqlite3.Row, table: str, ts_col: str = "ts") -> dict[str, Any]:
         cipher = self._require_cipher()
@@ -571,7 +586,14 @@ class AgentStorage:
             "after_value": after_value,
             "details": details or {},
         }
-        return self._insert_encrypted("agent_actions", "ts", ts, payload, retain_limit=2000)
+        try:
+            return self._insert_encrypted("agent_actions", "ts", ts, payload, retain_limit=2000)
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower():
+                log.warning("Banco SQLite ocupado ao registrar ação '%s'; prosseguindo sem interromper: %s", action_name, exc)
+                return -1
+            log.warning("Erro SQLite ao registrar ação '%s'; prosseguindo sem interromper: %s", action_name, exc)
+            return -1
 
     def get_recent_actions(self, limit: int = 60) -> list[dict[str, Any]]:
         return self._fetch_encrypted("agent_actions", "ts", limit=limit)
