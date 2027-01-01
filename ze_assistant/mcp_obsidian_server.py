@@ -37,7 +37,7 @@ except ImportError:
     # Compatibilidade com SDK oficial mcp 1.x
     from mcp.server.fastmcp import FastMCP  # type: ignore[no-redef]
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 ENV_PATH = BASE_DIR / ".env"
 
 # Caminho padrão do cofre do usuário (pode ser sobrescrito via OBSIDIAN_VAULT_PATH no .env ou ambiente)

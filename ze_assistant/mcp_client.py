@@ -1,7 +1,7 @@
 """Cliente MCP assíncrono encapsulado em ponte síncrona thread-safe para o assistente Zé.
 
 Responsabilidades:
-- Inicia e mantém uma sessão `stdio` persistente com `mcp_obsidian_server.py` em uma thread dedicada
+- Inicia e mantém uma sessão `stdio` persistente com `ze_assistant/mcp_obsidian_server.py` em uma thread dedicada
   (sem conflitar com `asyncio.run()` usado pelo `edge-tts` na thread principal).
 - Descobre dinamicamente as ferramentas expostas pelo servidor (`session.list_tools()`) e converte seus
   JSON Schemas automaticamente para o formato unificado de Function Calling / Tool Calling usado pelo Zé
@@ -25,7 +25,7 @@ from agent.config import BASE_DIR
 
 log = logging.getLogger(__name__)
 
-DEFAULT_MCP_SERVER_SCRIPT = BASE_DIR / "mcp_obsidian_server.py"
+DEFAULT_MCP_SERVER_SCRIPT = BASE_DIR / "ze_assistant" / "mcp_obsidian_server.py"
 
 # Chaves permitidas no subconjunto OpenAPI 3.0 aceito simultaneamente por Gemini v1beta e Groq/OpenAI
 _ALLOWED_SCHEMA_KEYS: frozenset[str] = frozenset(

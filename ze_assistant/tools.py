@@ -2344,7 +2344,7 @@ class ZeToolkit:
         return cleaned
 
     def _execute_mcp_tool(self, name: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Encaminha chamadas de ferramentas ao servidor MCP (`mcp_obsidian_server.py`)."""
+        """Encaminha chamadas de ferramentas ao servidor MCP (`ze_assistant/mcp_obsidian_server.py`)."""
         call_args = dict(params)
 
         if name == "salvar_conversa":
