@@ -18,7 +18,5 @@ yfinance>=0.2.50
 mcp>=1.2.0
 pyperclip>=1.9.0
 
-# Painel Desktop nativo + Bandeja do Windows (leve para 8 GB RAM)
-customtkinter>=5.2.2
-pystray>=0.19.5
-pillow>=10.0.0
+# Janela Desktop nativa via WebView2 (sem bandeja / sem CustomTkinter)
+pywebview>=5.1

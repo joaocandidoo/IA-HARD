@@ -1,0 +1,17 @@
+{
+  "apps_projects": [],
+  "voice": {
+    "wake_on_startup": false,
+    "tts_enabled": true,
+    "muted": true
+  },
+  "personality": {
+    "custom_instructions": ""
+  },
+  "window": {
+    "always_on_top": false
+  },
+  "mcp": {
+    "auto_connect": true
+  }
+}

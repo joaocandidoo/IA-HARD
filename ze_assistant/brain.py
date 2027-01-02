@@ -17,7 +17,7 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote_plus
 
 import httpx
@@ -25,6 +25,7 @@ import httpx
 from .config import ZeConfig
 from .llm_providers import ProviderSpec, get_provider_manager
 from .market_tv import parse_market_intent
+from .settings_store import find_app_project, load_settings
 from .tools import (
     APP_ALIASES,
     ZeToolkit,
@@ -68,7 +69,6 @@ _SYSTEM_PROMPT_TOOLS = (
     "4) TRAVA ANTI-RUÍDO: se receber texto solto que pareça trecho de vídeo, fala de terceiros ou frase sem pedido claro ao assistente, "
     "NÃO chame ferramentas de escrita ou salvamento (Obsidian, Git, git_sync_project, eventos ou arquivos) — apenas ignore ou peça confirmação rápida."
 )
-_SYSTEM_PROMPT = _SYSTEM_PROMPT_TOOLS
 
 _SYSTEM_PROMPT_FULL_CONTROL = (
     _SYSTEM_PROMPT_TOOLS
@@ -76,6 +76,12 @@ _SYSTEM_PROMPT_FULL_CONTROL = (
     "`analyze_clean_code`, `refactor_clean_code`, `rollback_last_refactor` e ferramentas MCP externas (`mcp__*`, "
     "como print de tela, gravação, mouse e teclado). Ao refatorar código, sempre valide o resultado e informe "
     "de forma direta o que foi feito."
+)
+
+_UI_MARKDOWN_GUIDE = (
+    "\n\nMODO CHAT DESKTOP (TEXTO): Estruture a resposta em Markdown limpo e objetivo quando agregar clareza "
+    "(títulos curtos, **negrito**, listas, tabelas e blocos de código com linguagem especificada). "
+    "Seja direto, preciso e sem enrolação."
 )
 
 _WEEKDAYS_PT: tuple[str, ...] = (
@@ -610,6 +616,21 @@ class ZeBrain:
         self._history.append({"role": "assistant", "content": assistant_text[:280]})
         self._last_llm_ts = time.monotonic()
 
+    def get_history_snapshot(self) -> list[dict[str, str]]:
+        """Retorna cópia rasa do histórico atual para isolamento entre conversas em memória."""
+        return [dict(item) for item in self._history]
+
+    def set_history(self, entries: list[dict[str, str]] | None) -> None:
+        """Substitui o histórico em memória e limpa o cache ao alternar conversas."""
+        self._history.clear()
+        for item in entries or []:
+            role = str(item.get("role") or "").strip()
+            content = str(item.get("content") or "")
+            if role in {"user", "assistant"} and content:
+                self._history.append({"role": role, "content": content[:280]})
+        self._last_llm_ts = time.monotonic() if self._history else 0.0
+        self._clear_cache()
+
     def _get_cached_reply(self, user_text: str) -> str | None:
         if self._cache_ttl_sec <= 0:
             return None
@@ -644,7 +665,25 @@ class ZeBrain:
         with self._cache_lock:
             self._cache.clear()
 
-    def process(self, user_text: str, is_voice: bool = True) -> BrainReply:
+    def _notify_progress(
+        self,
+        on_progress: Callable[[str, str], None] | None,
+        stage: str,
+        detail: str = "",
+    ) -> None:
+        if on_progress is None or self._abort_event.is_set():
+            return
+        try:
+            on_progress(stage, detail)
+        except Exception:
+            log.debug("Callback on_progress falhou (%s)", stage, exc_info=True)
+
+    def process(
+        self,
+        user_text: str,
+        is_voice: bool = True,
+        on_progress: Callable[[str, str], None] | None = None,
+    ) -> BrainReply:
         text = (user_text or "").strip()
         if not text:
             return BrainReply(text="", route="local")
@@ -652,8 +691,12 @@ class ZeBrain:
         if hasattr(self.toolkit, "reset_abort"):
             self.toolkit.reset_abort()
 
+        self._notify_progress(on_progress, "thinking", "Pensando...")
+
         # NÍVEL 1: Comandos rápidos locais (0 LLM)
-        local_reply = self._try_local_route(text)
+        local_reply = self._try_local_route(text, on_progress=on_progress)
+        if self._abort_event.is_set():
+            return BrainReply(text="Ação cancelada.", route="cancelled")
         if local_reply is not None:
             self.quota.record_local_call()
             if local_reply.text and not local_reply.should_exit and "limpei o histórico" not in local_reply.text.lower():
@@ -684,8 +727,10 @@ class ZeBrain:
             )
 
         self._prune_expired_history()
-        reply, cacheable = self._call_llm_with_fallback(text)
-        if reply.route not in {"local", "cache", "quota_blocked", "error"} and reply.text:
+        reply, cacheable = self._call_llm_with_fallback(text, is_voice=is_voice, on_progress=on_progress)
+        if self._abort_event.is_set() or reply.route == "cancelled":
+            return BrainReply(text="Ação cancelada.", route="cancelled")
+        if reply.route not in {"local", "cache", "quota_blocked", "error", "cancelled"} and reply.text:
             self._append_history(text, reply.text)
             if cacheable:
                 self._put_cached_reply(text, reply.text)
@@ -694,7 +739,11 @@ class ZeBrain:
     # ------------------------------------------------------------------
     # NÍVEL 1: Roteador Rápido Local (0 LLM)
     # ------------------------------------------------------------------
-    def _try_local_route(self, raw_text: str) -> BrainReply | None:
+    def _try_local_route(
+        self,
+        raw_text: str,
+        on_progress: Callable[[str, str], None] | None = None,
+    ) -> BrainReply | None:
         n = _norm(raw_text)
         n_clean = n.strip(" ?!.,;:-'\"")
         if not n_clean:
@@ -799,12 +848,15 @@ class ZeBrain:
         if market_intent is not None:
             intent_kind, intent_arg = market_intent
             if intent_kind == "summary":
+                self._notify_progress(on_progress, "tool", "get_market_summary")
                 res = self.toolkit.get_market_summary()
                 return BrainReply(text=res["spoken_text"], route="local")
             if intent_kind == "top_b3":
+                self._notify_progress(on_progress, "tool", "get_top_b3_stock")
                 res = self.toolkit.get_top_b3_stock()
                 return BrainReply(text=res["spoken_text"], route="local")
             if intent_kind == "stock":
+                self._notify_progress(on_progress, "tool", "get_stock_analysis")
                 res = self.toolkit.get_stock_analysis(intent_arg or "")
                 return BrainReply(text=res["spoken_text"], route="local")
 
@@ -814,6 +866,7 @@ class ZeBrain:
             r"\b(ta travando|esta travando|muito lento|ta lento|esta lento|destrava|destravar|otimiza o pc|otimizar o pc|otimiza tudo)\b",
             n_clean,
         ):
+            self._notify_progress(on_progress, "tool", "destravar_pc")
             res = self.toolkit.destravar_pc()
             return BrainReply(text=res["spoken_text"], route="local")
 
@@ -963,6 +1016,7 @@ class ZeBrain:
             r"temperatura|quanta ram|quanta memoria|uso de ram|uso de memoria|ram livre|memoria livre|uso de cpu|telemetria|qual perfil ta ativo|perfil atual)\b",
             n_clean,
         ) or n_clean in {"ram", "memoria", "cpu"}:
+            self._notify_progress(on_progress, "tool", "get_system_status")
             st = self.toolkit.get_system_status()
             temp_txt = f"{st['temp_c']:.0f} graus" if st.get("temp_c") is not None else "sem leitura de sensor"
             bat_txt = (
@@ -1164,6 +1218,15 @@ class ZeBrain:
 
             # Não interceptar leitura/edição de notas do Obsidian (mas permitir "abre o obsidian")
             if not re.match(r"^(?:minha\s+|uma\s+)?notas?\b", raw_target) and "no obsidian" not in raw_target:
+                # 0. App ou projeto cadastrado pelo usuário em Apps & Projetos
+                project_q = re.sub(r"^(?:projeto|pasta do projeto|aplicativo|programa|app)\s+", "", raw_target).strip()
+                registered = find_app_project(raw_target) or find_app_project(project_q)
+                if registered is not None:
+                    res = self.toolkit.open_app(registered["id"])
+                    if res.get("ok"):
+                        return BrainReply(text=f"Abrindo {registered['name']}.", route="local")
+                    return BrainReply(text=res.get("error") or f"Não consegui abrir {registered['name']}.", route="local")
+
                 # 1. Site explícito ou apelido conhecido
                 site_target = re.sub(r"^site\s+(?:do\s+|da\s+)?", "", raw_target).strip()
                 if site_target in _LOCAL_SITE_ALIASES:
@@ -1276,7 +1339,15 @@ class ZeBrain:
     # ------------------------------------------------------------------
     # NÍVEL 2: Multi-IA plugável com fallback automático (429 / rede / 5xx)
     # ------------------------------------------------------------------
-    def _call_llm_with_fallback(self, user_text: str) -> tuple[BrainReply, bool]:
+    def _call_llm_with_fallback(
+        self,
+        user_text: str,
+        is_voice: bool = True,
+        on_progress: Callable[[str, str], None] | None = None,
+    ) -> tuple[BrainReply, bool]:
+        if self._abort_event.is_set():
+            return BrainReply(text="Ação cancelada.", route="cancelled"), False
+
         self._tool_decls = self.toolkit.get_tool_declarations(include_full_control=self.full_control_mode)
         selected_tools = list(
             select_tool_declarations(
@@ -1306,8 +1377,8 @@ class ZeBrain:
             return (
                 BrainReply(
                     text=(
-                        "Nenhuma chave de IA na nuvem está configurada no .env. "
-                        "Configure GEMINI_API_KEY, GROQ_API_KEY, OPENAI_API_KEY, DEEPSEEK_API_KEY ou OPENROUTER_API_KEY."
+                        "Nenhuma chave de IA na nuvem está configurada no `.env`. "
+                        "Configure `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY` ou `OPENROUTER_API_KEY` em Configurações."
                     ),
                     route="error",
                 ),
@@ -1318,13 +1389,20 @@ class ZeBrain:
         errors: list[str] = []
 
         for idx, (spec, model_id, api_key) in enumerate(candidates):
+            if self._abort_event.is_set():
+                return BrainReply(text="Ação cancelada.", route="cancelled"), False
             provider = spec.provider_id
             has_next = idx + 1 < len(candidates)
             next_name = candidates[idx + 1][0].provider_id if has_next else ""
             try:
                 if spec.protocol == "gemini":
                     answer, cacheable = self._run_gemini_loop(
-                        user_text, selected_tools, model_id=model_id, api_key=api_key
+                        user_text,
+                        selected_tools,
+                        model_id=model_id,
+                        api_key=api_key,
+                        is_voice=is_voice,
+                        on_progress=on_progress,
                     )
                 else:
                     answer, cacheable = self._run_openai_compat_loop(
@@ -1333,15 +1411,18 @@ class ZeBrain:
                         api_key=api_key,
                         user_text=user_text,
                         selected_tools=selected_tools,
+                        is_voice=is_voice,
+                        on_progress=on_progress,
                     )
 
+                if self._abort_event.is_set():
+                    return BrainReply(text="Ação cancelada.", route="cancelled"), False
+
                 self.providers.clear_cooldown(provider)
-                if provider == "groq" and active_pid != "groq":
-                    route = "groq_fallback"
-                else:
-                    route = provider
+                route = "groq_fallback" if (provider == "groq" and active_pid != "groq") else provider
                 self.quota.record_llm_call(route)
-                return BrainReply(text=_clean_for_speech(answer), route=route), cacheable
+                final_text = _clean_for_speech(answer) if is_voice else (answer or "").strip()
+                return BrainReply(text=final_text or "Feito.", route=route), cacheable
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 errors.append(f"{provider} HTTP {status}")
@@ -1358,13 +1439,54 @@ class ZeBrain:
                 errors.append(f"{provider}: {exc}")
                 log.warning("Falha em %s (%s)%s", provider, exc, f" — tentando {next_name}." if has_next else ".")
 
+        detail = f" ({'; '.join(errors)})" if errors else ""
         return (
             BrainReply(
-                text="Não consegui falar com os provedores de IA agora. Tente de novo em instantes ou use um comando local.",
+                text=f"Não consegui obter resposta dos provedores de IA agora{detail}. Tente novamente em instantes.",
                 route="error",
             ),
             False,
         )
+
+    def _build_system_prompt(self, selected_tools: list[dict[str, Any]], is_voice: bool = True) -> str:
+        if not selected_tools:
+            prompt = _SYSTEM_PROMPT_CHAT
+        elif self.full_control_mode:
+            prompt = _SYSTEM_PROMPT_FULL_CONTROL
+        else:
+            prompt = _SYSTEM_PROMPT_TOOLS
+
+        if not is_voice:
+            prompt = (
+                prompt.replace(
+                    "Nunca use markdown, asteriscos, crases ou listas longas.",
+                    "Formate a resposta em Markdown claro quando útil.",
+                )
+                .replace(
+                    "NUNCA use markdown, asteriscos, crases, hashtags ou listas longas na resposta final.",
+                    "Formate a resposta final em Markdown limpo e bem estruturado.",
+                )
+                .replace("em 1 ou 2 frases curtas.", "de forma clara e objetiva.")
+                .replace("em 1 a 3 frases curtas.", "de forma clara e objetiva.")
+                + _UI_MARKDOWN_GUIDE
+            )
+
+        settings = load_settings()
+        custom_instructions = (settings.get("personality") or {}).get("custom_instructions", "").strip()
+        if custom_instructions:
+            prompt += f"\n\nInstruções personalizadas do usuário (siga sempre): {custom_instructions}"
+
+        if selected_tools:
+            apps = settings.get("apps_projects") or []
+            if apps:
+                summary = "; ".join(
+                    f"{item['name']} ({item.get('path') or item.get('url') or item.get('command')})"
+                    for item in apps[:20]
+                )
+                prompt += (
+                    f"\n\nApps e projetos cadastrados pelo usuário (use `open_app` pelo nome ou trabalhe na pasta): {summary}."
+                )
+        return prompt
 
     def _run_gemini_loop(
         self,
@@ -1372,6 +1494,8 @@ class ZeBrain:
         selected_tools: list[dict[str, Any]],
         model_id: str | None = None,
         api_key: str | None = None,
+        is_voice: bool = True,
+        on_progress: Callable[[str, str], None] | None = None,
     ) -> tuple[str, bool]:
         chosen_model = model_id or self.config.gemini_model
         chosen_key = api_key or self.config.gemini_api_key
@@ -1385,13 +1509,13 @@ class ZeBrain:
             t.get("name") in _MCP_LONG_ARG_TOOLS or str(t.get("name", "")).startswith("mcp__")
             for t in selected_tools
         )
-        max_tokens = max(base_max_tokens, 1500) if (has_mcp_tools or self.full_control_mode) else base_max_tokens
-        if not selected_tools:
-            sys_prompt = _SYSTEM_PROMPT_CHAT
-        elif self.full_control_mode:
-            sys_prompt = _SYSTEM_PROMPT_FULL_CONTROL
+        if not is_voice:
+            max_tokens = max(base_max_tokens, 2048)
+        elif has_mcp_tools or self.full_control_mode:
+            max_tokens = max(base_max_tokens, 1500)
         else:
-            sys_prompt = _SYSTEM_PROMPT_TOOLS
+            max_tokens = base_max_tokens
+        sys_prompt = self._build_system_prompt(selected_tools, is_voice=is_voice)
 
         gen_config: dict[str, Any] = {
             "temperature": 0.3,
@@ -1408,9 +1532,11 @@ class ZeBrain:
 
         cacheable = True
         max_steps = 8 if self.full_control_mode else 5
-        for _step in range(max_steps):
+        for step in range(max_steps):
             if self._abort_event.is_set():
-                return "Ação interrompida a pedido do usuário.", False
+                return "Ação cancelada.", False
+            if step > 0:
+                self._notify_progress(on_progress, "generating", "Gerando resposta...")
             payload: dict[str, Any] = {
                 "systemInstruction": {"parts": [{"text": sys_prompt}]},
                 "contents": contents,
@@ -1421,6 +1547,8 @@ class ZeBrain:
 
             resp = self._client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
+            if self._abort_event.is_set():
+                return "Ação cancelada.", False
             data = resp.json()
 
             candidates = data.get("candidates") or []
@@ -1432,20 +1560,23 @@ class ZeBrain:
             fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
 
             if not fn_calls:
+                self._notify_progress(on_progress, "generating", "Gerando resposta...")
+                joiner = "\n\n" if not is_voice else " "
                 texts = [p.get("text", "") for p in parts if "text" in p]
-                return (" ".join(t.strip() for t in texts if t.strip()) or "Feito."), cacheable
+                return (joiner.join(t.strip() for t in texts if t.strip()) or "Feito."), cacheable
 
             calls_and_results: list[tuple[str, dict[str, Any]]] = []
             response_parts = []
             for call in fn_calls:
                 if self._abort_event.is_set():
-                    return "Ação interrompida a pedido do usuário.", False
+                    return "Ação cancelada.", False
                 fname = str(call.get("name") or "")
                 fargs = call.get("args") or {}
                 if fname in _MUTATING_TOOLS or fname.startswith("mcp__"):
                     cacheable = False
                 if fname in _CACHE_INVALIDATING_TOOLS:
                     self._clear_cache()
+                self._notify_progress(on_progress, "tool", fname)
                 result = self._execute_tool_with_mcp_fallback(fname, fargs)
                 calls_and_results.append((fname, result))
                 response_parts.append(
@@ -1474,6 +1605,8 @@ class ZeBrain:
         api_key: str,
         user_text: str,
         selected_tools: list[dict[str, Any]],
+        is_voice: bool = True,
+        on_progress: Callable[[str, str], None] | None = None,
     ) -> tuple[str, bool]:
         headers: dict[str, str] = {
             "Authorization": f"Bearer {api_key}",
@@ -1485,13 +1618,13 @@ class ZeBrain:
             t.get("name") in _MCP_LONG_ARG_TOOLS or str(t.get("name", "")).startswith("mcp__")
             for t in selected_tools
         )
-        max_tokens = max(base_max_tokens, 1500) if (has_mcp_tools or self.full_control_mode) else base_max_tokens
-        if not selected_tools:
-            sys_prompt = _SYSTEM_PROMPT_CHAT
-        elif self.full_control_mode:
-            sys_prompt = _SYSTEM_PROMPT_FULL_CONTROL
+        if not is_voice:
+            max_tokens = max(base_max_tokens, 2048)
+        elif has_mcp_tools or self.full_control_mode:
+            max_tokens = max(base_max_tokens, 1500)
         else:
-            sys_prompt = _SYSTEM_PROMPT_TOOLS
+            max_tokens = base_max_tokens
+        sys_prompt = self._build_system_prompt(selected_tools, is_voice=is_voice)
         openai_tools = [
             {
                 "type": "function",
@@ -1511,9 +1644,11 @@ class ZeBrain:
         is_reasoning_model = model_id.lower().startswith(("o1", "o3", "o4", "gpt-5"))
         cacheable = True
         max_steps = 8 if self.full_control_mode else 5
-        for _step in range(max_steps):
+        for step in range(max_steps):
             if self._abort_event.is_set():
-                return "Ação interrompida a pedido do usuário.", False
+                return "Ação cancelada.", False
+            if step > 0:
+                self._notify_progress(on_progress, "generating", "Gerando resposta...")
             payload: dict[str, Any] = {
                 "model": model_id,
                 "messages": messages,
@@ -1529,18 +1664,21 @@ class ZeBrain:
 
             resp = self._client.post(spec.chat_url, headers=headers, json=payload)
             resp.raise_for_status()
+            if self._abort_event.is_set():
+                return "Ação cancelada.", False
             data = resp.json()
 
             msg = ((data.get("choices") or [{}])[0]).get("message") or {}
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
+                self._notify_progress(on_progress, "generating", "Gerando resposta...")
                 return str(msg.get("content") or "Feito.").strip(), cacheable
 
             calls_and_results: list[tuple[str, dict[str, Any]]] = []
             tool_messages: list[dict[str, Any]] = []
             for tc in tool_calls:
                 if self._abort_event.is_set():
-                    return "Ação interrompida a pedido do usuário.", False
+                    return "Ação cancelada.", False
                 fn = tc.get("function") or {}
                 fname = str(fn.get("name") or "")
                 raw_args = fn.get("arguments") or "{}"
@@ -1552,6 +1690,7 @@ class ZeBrain:
                     cacheable = False
                 if fname in _CACHE_INVALIDATING_TOOLS:
                     self._clear_cache()
+                self._notify_progress(on_progress, "tool", fname)
                 result = self._execute_tool_with_mcp_fallback(fname, fargs)
                 calls_and_results.append((fname, result))
                 tool_messages.append(

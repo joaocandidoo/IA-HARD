@@ -1,1827 +1,1386 @@
-"""Painel desktop moderno, compacto e leve para o assistente Zé (Windows / 8 GB RAM).
-
-Recursos:
-- Interface dark compacta (~420x540px, redimensionável) em CustomTkinter.
-- Cabeçalho com status em tempo real, seletor Multi-IA (llm_providers.py),
-  botão Fixar no canto superior direito (-topmost) e modal de configuração de APIs (.env).
-- Área de chat com bolhas separadas (Você / Zé / Sistema) e rolagem automática.
-- Barra inferior com envio por texto (Enter), gravação sob demanda (🎙) e toggle "Ei Zé" ON/OFF.
-- Integração com bandeja do Windows (pystray): fechar (X) oculta na bandeja sem matar o Zé.
-- Thread-safety estrita: STT, wake word, LLM e TTS rodam em threads separadas e toda atualização
-  de UI acontece exclusivamente via root.after(0, ...).
-"""
+"""Ponte Python/JS do aplicativo desktop 'Zé IA' via pywebview."""
 
 from __future__ import annotations
 
+import ctypes
+import json
 import logging
 import os
+import queue
+import sys
 import threading
-import time
+import uuid
+from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-import customtkinter as ctk
-import pystray
-from PIL import Image, ImageDraw
+import webview
 
 from .brain import ZeBrain
 from .config import ZeConfig
-from .llm_providers import PROVIDER_ORDER, PROVIDER_SPECS, update_env_variables
-from .mcp_bridge import ensure_mcp_config_file, save_mcp_config
-from .voice_io import VoiceIO, extract_wake_command, is_meaningless_utterance
+from .llm_providers import PROVIDER_ORDER, PROVIDER_SPECS, save_api_key
+from .mcp_bridge import DEFAULT_MCP_CONFIG_PATH, read_mcp_config_text, save_mcp_config
+from .settings_store import (
+    delete_app_project,
+    find_app_project,
+    load_settings,
+    update_settings_section,
+    upsert_app_project,
+)
+from .voice_io import VoiceIO, extract_wake_command, is_meaningless_utterance, is_whisper_hallucination
 
 log = logging.getLogger(__name__)
 
-# Paleta dark moderna (inspirada em widgets nativos de IA)
-BG_APP = "#0F1117"
-BG_CHAT = "#0F1117"
-BG_SURFACE = "#151923"
-BG_ELEVATED = "#1C2230"
-BG_BUBBLE_USER = "#2563EB"
-BG_BUBBLE_ZE = "#1C2230"
-BG_BUBBLE_SYS = "#151A25"
-BORDER_SUBTLE = "#262E3F"
-TEXT_PRIMARY = "#F1F5F9"
-TEXT_SECONDARY = "#94A3B8"
-TEXT_USER = "#FFFFFF"
-ACCENT = "#3B82F6"
-ACCENT_HOVER = "#2563EB"
-DANGER = "#EF4444"
-DANGER_HOVER = "#DC2626"
-FULL_CONTROL_ON = "#EA580C"
-FULL_CONTROL_ON_HOVER = "#DC2626"
-FULL_CONTROL_BORDER = "#F97316"
-SUCCESS = "#22C55E"
+WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
+CHAT_WORKER_TIMEOUT_SEC = 90.0
+MAX_SESSION_CONVERSATIONS = 15
+SESSION_TITLE_MAX_LEN = 30
 
-STATUS_COLORS: dict[str, str] = {
-    "Pronto": "#22C55E",
-    "Ouvindo...": "#38BDF8",
-    "Pensando...": "#F59E0B",
-    "Falando...": "#A855F7",
-    "Erro": "#EF4444",
-}
-
-DEFAULT_WIDTH = 420
-DEFAULT_HEIGHT = 540
-MIN_WIDTH = 360
-MIN_HEIGHT = 440
-MAX_CHAT_MESSAGES = 120
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
 
 
-def _create_tray_icon_image(listening: bool = False) -> Image.Image:
-    """Gera ícone nítido 64x64 em memória para a bandeja do Windows (sem arquivos externos)."""
-    size = 64
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    ring_color = (34, 197, 94, 255) if listening else (59, 130, 246, 255)
-    fill_color = (15, 17, 23, 255)
-
-    draw.ellipse((2, 2, size - 3, size - 3), fill=fill_color, outline=ring_color, width=5)
-
-    # Letra "Z" geométrica bem legível mesmo em 16x16 na bandeja
-    stroke = (241, 245, 249, 255)
-    draw.line([(20, 20), (44, 20)], fill=stroke, width=6)
-    draw.line([(43, 20), (21, 44)], fill=stroke, width=6)
-    draw.line([(20, 44), (44, 44)], fill=stroke, width=6)
-
-    # Ponto de status pequeno no canto inferior direito quando escuta está ativa
-    if listening:
-        draw.ellipse((46, 46, 60, 60), fill=(34, 197, 94, 255), outline=(15, 17, 23, 255), width=2)
-
-    return img
+def _now_time() -> str:
+    return datetime.now().strftime("%H:%M")
 
 
-class ApiKeysModal(ctk.CTkToplevel):
-    """Modal compacto para colar e salvar chaves de API no `.env` sem reiniciar."""
+def _make_conversation_title(text: str) -> str:
+    clean = " ".join((text or "").split())
+    if not clean:
+        return "Nova conversa"
+    if len(clean) <= SESSION_TITLE_MAX_LEN:
+        return clean
+    return clean[: SESSION_TITLE_MAX_LEN - 1].rstrip() + "…"
 
-    def __init__(
-        self,
-        parent: ZeDesktopPanel,
-        focus_provider: str | None = None,
-    ) -> None:
-        super().__init__(parent.root)
-        self._panel = parent
-        self._focus_provider = focus_provider
-        self._entries: dict[str, ctk.CTkEntry] = {}
-        self._initial_values: dict[str, str] = {}
-        self._show_keys_var = ctk.BooleanVar(value=False)
 
-        self.title("Configurar APIs — Zé")
-        self.configure(fg_color=BG_APP)
-        self.resizable(False, False)
-        self.transient(parent.root)
-        self.grab_set()
-
-        width, height = 410, 455
-        self.update_idletasks()
-        px = parent.root.winfo_rootx()
-        py = parent.root.winfo_rooty()
-        pw = max(parent.root.winfo_width(), DEFAULT_WIDTH)
-        ph = max(parent.root.winfo_height(), DEFAULT_HEIGHT)
-        x = max(20, px + (pw - width) // 2)
-        y = max(20, py + (ph - height) // 2)
-        self.geometry(f"{width}x{height}+{x}+{y}")
-
-        if parent._is_pinned:
-            self.attributes("-topmost", True)
-
-        self._build_ui()
-        self.protocol("WM_DELETE_WINDOW", self._close)
-
-    def _build_ui(self) -> None:
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=16, pady=(14, 6))
-
-        ctk.CTkLabel(
-            header,
-            text="Chaves de API (.env)",
-            font=ctk.CTkFont(size=15, weight="bold"),
-            text_color=TEXT_PRIMARY,
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            header,
-            text="Salva direto no .env e recarrega os modelos na hora.",
-            font=ctk.CTkFont(size=11),
-            text_color=TEXT_SECONDARY,
-        ).pack(anchor="w", pady=(2, 0))
-
-        form = ctk.CTkFrame(self, fg_color=BG_SURFACE, corner_radius=12, border_width=1, border_color=BORDER_SUBTLE)
-        form.pack(fill="both", expand=True, padx=16, pady=8)
-
-        providers = self._panel.brain.providers
-        for pid in PROVIDER_ORDER:
-            spec = PROVIDER_SPECS[pid]
-            current_val = providers.get_api_key(pid)
-            self._initial_values[spec.env_key] = current_val
-
-            row_top = ctk.CTkFrame(form, fg_color="transparent")
-            row_top.pack(fill="x", padx=12, pady=(8, 2))
-
-            label_text = f"{spec.label} ({spec.env_key})"
-            ctk.CTkLabel(
-                row_top,
-                text=label_text,
-                font=ctk.CTkFont(size=11, weight="bold"),
-                text_color=TEXT_PRIMARY,
-            ).pack(side="left")
-
-            badge_text = "Configurada" if current_val else "Não definida"
-            badge_color = SUCCESS if current_val else "#F59E0B"
-            ctk.CTkLabel(
-                row_top,
-                text=badge_text,
-                font=ctk.CTkFont(size=10),
-                text_color=badge_color,
-            ).pack(side="right")
-
-            entry = ctk.CTkEntry(
-                form,
-                height=30,
-                show="•",
-                placeholder_text=f"Cole sua {spec.env_key}...",
-                fg_color=BG_APP,
-                border_color=ACCENT if pid == self._focus_provider else BORDER_SUBTLE,
-                text_color=TEXT_PRIMARY,
-                font=ctk.CTkFont(size=12),
-            )
-            if current_val:
-                entry.insert(0, current_val)
-            entry.pack(fill="x", padx=12, pady=(0, 2))
-            self._entries[spec.env_key] = entry
-
-            if pid == self._focus_provider:
-                entry.after(60, entry.focus_set)
-
-        toggle_row = ctk.CTkFrame(form, fg_color="transparent")
-        toggle_row.pack(fill="x", padx=12, pady=(6, 10))
-        ctk.CTkCheckBox(
-            toggle_row,
-            text="Mostrar chaves",
-            variable=self._show_keys_var,
-            command=self._toggle_visibility,
-            font=ctk.CTkFont(size=11),
-            text_color=TEXT_SECONDARY,
-            checkbox_width=16,
-            checkbox_height=16,
-        ).pack(side="left")
-
-        btn_row = ctk.CTkFrame(self, fg_color="transparent")
-        btn_row.pack(fill="x", padx=16, pady=(4, 14))
-
-        ctk.CTkButton(
-            btn_row,
-            text="Cancelar",
-            width=96,
-            height=34,
-            fg_color=BG_ELEVATED,
-            hover_color="#262E3F",
-            text_color=TEXT_PRIMARY,
-            command=self._close,
-        ).pack(side="left")
-
-        ctk.CTkButton(
-            btn_row,
-            text="Salvar e Recarregar",
-            height=34,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            text_color=TEXT_USER,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=self._save,
-        ).pack(side="right", fill="x", expand=True, padx=(10, 0))
-
-    def _toggle_visibility(self) -> None:
-        mask = "" if self._show_keys_var.get() else "•"
-        for entry in self._entries.values():
-            entry.configure(show=mask)
-
-    def _save(self) -> None:
-        updates: dict[str, str] = {}
-        for env_key, entry in self._entries.items():
-            val = entry.get().strip()
-            if val != self._initial_values.get(env_key, ""):
-                updates[env_key] = val
-
-        if not updates:
-            self._close()
-            return
-
-        res = update_env_variables(updates, env_path=self._panel.config.env_path)
-        if not res.get("ok"):
-            self._panel._append_message("system", f"Erro ao salvar .env: {res.get('error', 'desconhecido')}")
-            return
-
-        self._panel._on_api_keys_saved(list(updates.keys()), focus_provider=self._focus_provider)
-        self._close()
-
-    def _close(self) -> None:
+def _find_window_hwnd_win32(window: webview.Window) -> int | None:
+    """Resolve o HWND nativo da janela pywebview sem acessar propriedades WinForms fora da STA."""
+    native = getattr(window, "native", None)
+    if native is not None:
         try:
-            self.grab_release()
-        except Exception:
-            pass
-        self._panel._api_modal = None
-        self.destroy()
+            handle = getattr(native, "Handle", None)
+            if handle is not None:
+                hwnd = int(handle.ToInt64()) if hasattr(handle, "ToInt64") else int(handle)
+                if hwnd:
+                    return hwnd
+        except Exception as exc:
+            log.debug("Leitura direta de native.Handle indisponível: %s", exc)
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    current_pid = os.getpid()
+    target_title = str(getattr(window, "title", "") or "Zé IA")
+    found_hwnd: list[int] = []
+
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value != current_pid:
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        if buf.value == target_title:
+            found_hwnd.insert(0, int(hwnd))
+            return False
+        if not found_hwnd:
+            found_hwnd.append(int(hwnd))
+        return True
+
+    user32.EnumWindows(enum_proc(_callback), 0)
+    return found_hwnd[0] if found_hwnd else None
 
 
-class McpConfigModal(ctk.CTkToplevel):
-    """Modal compacto para editar, validar e reconectar servidores MCP (`data/mcp_servers.json`)."""
+def _apply_native_always_on_top(window: webview.Window, enabled: bool) -> None:
+    """Aplica estado topmost via Win32 SetWindowPos (seguro em qualquer thread)."""
+    if sys.platform != "win32":
+        window.on_top = bool(enabled)
+        return
 
-    def __init__(self, parent: ZeDesktopPanel) -> None:
-        super().__init__(parent.root)
-        self._panel = parent
-        self._config_path = self._resolve_config_path()
+    hwnd = _find_window_hwnd_win32(window)
+    if not hwnd:
+        raise RuntimeError("Handle nativo (HWND) da janela não encontrado.")
 
-        self.title("Configurar MCP — Zé")
-        self.configure(fg_color=BG_APP)
-        self.resizable(True, True)
-        self.minsize(420, 380)
-        self.transient(parent.root)
-        self.grab_set()
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SetWindowPos.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
 
-        width, height = 470, 440
-        self.update_idletasks()
-        px = parent.root.winfo_rootx()
-        py = parent.root.winfo_rooty()
-        pw = max(parent.root.winfo_width(), DEFAULT_WIDTH)
-        ph = max(parent.root.winfo_height(), DEFAULT_HEIGHT)
-        x = max(20, px + (pw - width) // 2)
-        y = max(20, py + (ph - height) // 2)
-        self.geometry(f"{width}x{height}+{x}+{y}")
-
-        if parent._is_pinned:
-            self.attributes("-topmost", True)
-
-        self._build_ui()
-        self._load_current_json()
-        self.protocol("WM_DELETE_WINDOW", self._close)
-
-    def _resolve_config_path(self) -> Path:
-        try:
-            st = self._panel.brain.get_mcp_status()
-            cfg = st.get("config_path")
-            if cfg:
-                return ensure_mcp_config_file(Path(cfg))
-        except Exception:
-            pass
-        return ensure_mcp_config_file()
-
-    def _build_ui(self) -> None:
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=16, pady=(14, 6))
-
-        ctk.CTkLabel(
-            header,
-            text="Servidores MCP (data/mcp_servers.json)",
-            font=ctk.CTkFont(size=15, weight="bold"),
-            text_color=TEXT_PRIMARY,
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            header,
-            text='Cole o JSON "mcpServers" (mesmo formato do Antigravity) e salve.',
-            font=ctk.CTkFont(size=11),
-            text_color=TEXT_SECONDARY,
-        ).pack(anchor="w", pady=(2, 0))
-
-        editor_box = ctk.CTkFrame(
-            self,
-            fg_color=BG_SURFACE,
-            corner_radius=12,
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-        )
-        editor_box.pack(fill="both", expand=True, padx=16, pady=8)
-
-        self._textbox = ctk.CTkTextbox(
-            editor_box,
-            fg_color=BG_APP,
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family="Consolas", size=11),
-            wrap="none",
-        )
-        self._textbox.pack(fill="both", expand=True, padx=10, pady=(10, 6))
-
-        self._feedback_label = ctk.CTkLabel(
-            editor_box,
-            text="",
-            font=ctk.CTkFont(size=11),
-            text_color=TEXT_SECONDARY,
-            anchor="w",
-            justify="left",
-            wraplength=420,
-        )
-        self._feedback_label.pack(fill="x", padx=10, pady=(0, 8))
-
-        btn_row = ctk.CTkFrame(self, fg_color="transparent")
-        btn_row.pack(fill="x", padx=16, pady=(4, 14))
-
-        ctk.CTkButton(
-            btn_row,
-            text="Fechar",
-            width=82,
-            height=34,
-            fg_color=BG_ELEVATED,
-            hover_color="#262E3F",
-            text_color=TEXT_PRIMARY,
-            command=self._close,
-        ).pack(side="left")
-
-        ctk.CTkButton(
-            btn_row,
-            text="Salvar JSON",
-            width=116,
-            height=34,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            text_color=TEXT_USER,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=self._save_only,
-        ).pack(side="right", padx=(8, 0))
-
-        self._reconnect_btn = ctk.CTkButton(
-            btn_row,
-            text="Reconectar MCP",
-            height=34,
-            fg_color=FULL_CONTROL_ON,
-            hover_color=FULL_CONTROL_ON_HOVER,
-            text_color=TEXT_USER,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=self._save_and_reconnect,
-        )
-        self._reconnect_btn.pack(side="right", fill="x", expand=True, padx=(8, 0))
-
-    def _load_current_json(self) -> None:
-        try:
-            content = self._config_path.read_text(encoding="utf-8")
-        except OSError as exc:
-            content = '{\n  "mcpServers": {}\n}\n'
-            self._set_feedback(f"Erro ao ler arquivo: {exc}", is_error=True)
-        self._textbox.delete("1.0", "end")
-        self._textbox.insert("1.0", content)
-
-    def _set_feedback(self, text: str, is_error: bool = False) -> None:
-        self._feedback_label.configure(
-            text=text,
-            text_color=DANGER if is_error else SUCCESS,
-        )
-
-    def _validate_and_save(self) -> dict[str, Any]:
-        raw = self._textbox.get("1.0", "end").strip()
-        res = save_mcp_config(raw, config_path=self._config_path)
-        if not res.get("ok"):
-            self._set_feedback(res.get("error", "Erro ao validar JSON MCP."), is_error=True)
-            return res
-        count = int(res.get("count", 0))
-        self._set_feedback(f"Salvo em data/mcp_servers.json ({count} servidor(es) ativo(s)).", is_error=False)
-        self._panel._append_message(
-            "system",
-            f"Configuração MCP salva ({count} servidor(es) configurado(s)).",
-        )
-        return res
-
-    def _save_only(self) -> None:
-        self._validate_and_save()
-
-    def _save_and_reconnect(self) -> None:
-        res = self._validate_and_save()
-        if not res.get("ok"):
-            return
-        self._panel.reconnect_mcp_async()
-        self._close()
-
-    def _close(self) -> None:
-        try:
-            self.grab_release()
-        except Exception:
-            pass
-        self._panel._mcp_modal = None
-        self.destroy()
+    insert_after = _HWND_TOPMOST if enabled else _HWND_NOTOPMOST
+    flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE
+    ok = user32.SetWindowPos(
+        ctypes.c_void_p(hwnd),
+        ctypes.c_void_p(insert_after),
+        0,
+        0,
+        0,
+        0,
+        flags,
+    )
+    if not ok:
+        err_code = ctypes.get_last_error()
+        raise OSError(err_code, f"SetWindowPos falhou (WinError {err_code})")
 
 
-class ZeDesktopPanel:
-    """Painel flutuante nativo do Zé com chat, voz, Multi-IA e bandeja do Windows."""
+def _format_tool_label(tool_name: str) -> str:
+    raw = (tool_name or "").strip()
+    if not raw:
+        return "ferramenta"
+    if raw.startswith("mcp__"):
+        parts = [p for p in raw.split("__") if p]
+        if len(parts) >= 3:
+            return f"{parts[1]} · {parts[2]}"
+        if len(parts) == 2:
+            return parts[1]
+    return raw
+
+
+def _extract_mcp_errors(mcp_status: dict[str, Any]) -> list[str]:
+    issues: list[str] = []
+    if not isinstance(mcp_status, dict):
+        return issues
+
+    top_err = str(mcp_status.get("error") or "").strip()
+    if top_err:
+        issues.append(top_err)
+
+    raw_errors = mcp_status.get("errors")
+    if isinstance(raw_errors, dict):
+        for srv, msg in raw_errors.items():
+            if msg:
+                issues.append(f"{srv}: {msg}")
+    elif isinstance(raw_errors, list):
+        for item in raw_errors:
+            if item:
+                issues.append(str(item))
+
+    servers = mcp_status.get("servers")
+    if isinstance(servers, list):
+        for srv in servers:
+            if isinstance(srv, dict) and srv.get("error"):
+                name = srv.get("name") or srv.get("id") or "servidor"
+                entry = f"{name}: {srv['error']}"
+                if entry not in issues:
+                    issues.append(entry)
+    elif isinstance(servers, dict):
+        for name, srv in servers.items():
+            if isinstance(srv, dict) and srv.get("error"):
+                entry = f"{name}: {srv['error']}"
+                if entry not in issues:
+                    issues.append(entry)
+    return issues
+
+
+class _ZeBridgeApi:
+    """API exposta ao frontend via `window.pywebview.api`."""
+
+    def __init__(self, app: ZeDesktopApp) -> None:
+        self._app = app
+
+    def get_initial_state(self) -> dict[str, Any]:
+        return self._app.build_state_snapshot()
+
+    def send_message(self, text: str, request_id: str | None = None) -> dict[str, Any]:
+        return self._app.submit_text_message(text, client_request_id=request_id)
+
+    def cancel_current_action(self) -> dict[str, Any]:
+        return self._app.cancel_current_action()
+
+    def start_new_conversation(self) -> dict[str, Any]:
+        return self._app.start_new_conversation()
+
+    def select_conversation(self, session_id: str) -> dict[str, Any]:
+        return self._app.select_conversation(session_id)
+
+    def delete_conversation(self, session_id: str) -> dict[str, Any]:
+        return self._app.delete_conversation(session_id)
+
+    def select_model(self, provider: str, model: str) -> dict[str, Any]:
+        return self._app.select_model(provider, model)
+
+    def toggle_always_on_top(self) -> dict[str, Any]:
+        return self._app.toggle_always_on_top()
+
+    def toggle_full_control(self) -> dict[str, Any]:
+        return self._app.toggle_full_control()
+
+    def toggle_wake_listening(self) -> dict[str, Any]:
+        return self._app.toggle_wake_listening()
+
+    def start_voice_dictation(self) -> dict[str, Any]:
+        return self._app.start_voice_dictation()
+
+    def finish_voice_dictation(self) -> dict[str, Any]:
+        return self._app.finish_voice_dictation()
+
+    def cancel_voice_dictation(self) -> dict[str, Any]:
+        return self._app.cancel_voice_dictation()
+
+    def resolve_confirmation(self, request_id: str, approved: bool) -> dict[str, Any]:
+        return self._app.resolve_confirmation(request_id, approved)
+
+    # Apps & Projetos
+    def list_apps_projects(self) -> dict[str, Any]:
+        return self._app.list_apps_projects()
+
+    def save_app_project(self, entry: dict[str, Any]) -> dict[str, Any]:
+        return self._app.save_app_project(entry)
+
+    def delete_app_project(self, project_id: str) -> dict[str, Any]:
+        return self._app.delete_app_project(project_id)
+
+    def open_app_project(self, project_id: str) -> dict[str, Any]:
+        return self._app.open_app_project(project_id)
+
+    # MCP & Ferramentas
+    def get_mcp_panel_data(self) -> dict[str, Any]:
+        return self._app.get_mcp_panel_data()
+
+    def set_mcp_auto_connect(self, enabled: bool) -> dict[str, Any]:
+        return self._app.set_mcp_auto_connect(enabled)
+
+    def save_mcp_config_json(self, json_text: str) -> dict[str, Any]:
+        return self._app.save_mcp_config_json(json_text)
+
+    def reconnect_mcp(self) -> dict[str, Any]:
+        return self._app.reconnect_mcp()
+
+    # Configurações
+    def get_settings_data(self) -> dict[str, Any]:
+        return self._app.get_settings_data()
+
+    def save_provider_key(self, provider: str, api_key: str) -> dict[str, Any]:
+        return self._app.save_provider_key(provider, api_key)
+
+    def update_voice_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        return self._app.update_voice_settings(updates)
+
+    def save_personality(self, custom_instructions: str) -> dict[str, Any]:
+        return self._app.save_personality(custom_instructions)
+
+    def set_always_on_top(self, enabled: bool) -> dict[str, Any]:
+        return self._app.set_always_on_top(enabled)
+
+
+class ZeDesktopApp:
+    """Controlador da janela nativa pywebview com fila assíncrona de eventos e cancelamento real."""
 
     def __init__(
         self,
         config: ZeConfig,
         brain: ZeBrain,
         voice: VoiceIO,
-        live: bool = False,
         start_wake_listening: bool = True,
-        on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.brain = brain
         self.voice = voice
-        self.live = live
-        self._on_shutdown = on_shutdown
 
-        # Sincronização e estado de threads
-        self._shutdown_event = threading.Event()
-        self._closing = False
-        self._brain_lock = threading.Lock()
-        self._mic_lock = threading.Lock()
+        settings = load_settings()
+        self._always_on_top = bool(settings["window"]["always_on_top"])
+        self._auto_connect_mcp = bool(settings["mcp"]["auto_connect"])
+        self._wake_desired = bool(start_wake_listening and settings["voice"]["wake_on_startup"])
 
-        self._wake_enabled = bool(start_wake_listening and not voice.text_mode)
-        self._wake_session_stop: threading.Event | None = None
+        self.voice.tts.enabled = bool(settings["voice"]["tts_enabled"] and not settings["voice"]["muted"])
+
+        self._window: webview.Window | None = None
+        self._window_ready = threading.Event()
+        self._api = _ZeBridgeApi(self)
+
+        self._event_queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
+
+        self._status: str = "ready"
+        self._turn_lock = threading.Lock()
+        self._turn_seq: int = 0
+        self._active_request_id: str | None = None
+        self._is_busy = False
+        self._recording_manual = False
+
+        self._mcp_lock = threading.Lock()
+        self._mcp_pending = False
+        self._mcp_transition: str = "idle"
+
+        self._shutdown_lock = threading.Lock()
+        self._is_shutting_down = False
+
+        self._wake_lock = threading.Lock()
+        self._wake_stop = threading.Event()
         self._wake_thread: threading.Thread | None = None
 
-        self._manual_recording = False
-        self._manual_record_stop: threading.Event | None = None
-
-        self._is_pinned = False
-        self._current_status = "Pronto"
-        self._model_map: dict[str, tuple[str, str, bool]] = {}
-        self._current_model_label = ""
-        self._api_modal: ApiKeysModal | None = None
-        self._mcp_modal: McpConfigModal | None = None
-        self._full_control_active = False
-        self._full_control_busy = False
-        self._full_control_lock = threading.Lock()
-        self._mcp_tool_count = 0
-        self._mcp_shutdown_thread: threading.Thread | None = None
-        self._message_widgets: list[ctk.CTkBaseClass] = []
-        self._resize_job: str | None = None
-        self._bubble_labels: list[ctk.CTkLabel] = []
-
-        self._tray_icon: pystray.Icon | None = None
-        self._tray_thread: threading.Thread | None = None
-
-        # Configuração CustomTkinter
-        ctk.set_appearance_mode("dark")
-        ctk.set_default_color_theme("blue")
-
-        self.root = ctk.CTk()
-        self.root.title("Zé — Assistente IA")
-        self.root.configure(fg_color=BG_APP)
-        self.root.minsize(MIN_WIDTH, MIN_HEIGHT)
-        self.root.resizable(True, True)
-        self._place_initial_geometry()
-
-        # Fechar (X) minimiza para a bandeja sem encerrar o Zé
-        self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
-        self.root.bind("<Configure>", self._on_window_configure)
-
-        self._build_ui()
-        self._refresh_model_dropdown()
-        self._start_tray_icon()
-
-    # ------------------------------------------------------------------
-    # Utilitários thread-safe de UI
-    # ------------------------------------------------------------------
-    def _ui(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
-        """Agenda atualização estritamente na thread principal do Tkinter."""
-        if self._closing:
-            return
-        try:
-            self.root.after(0, lambda: self._safe_run_ui(func, *args, **kwargs))
-        except Exception:
-            pass
-
-    def _safe_run_ui(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
-        if self._closing:
-            return
-        try:
-            func(*args, **kwargs)
-        except Exception:
-            log.debug("Ignorando atualização de UI após fechamento", exc_info=True)
-
-    def _place_initial_geometry(self) -> None:
-        self.root.update_idletasks()
-        sw = self.root.winfo_screenwidth()
-        x = max(0, sw - DEFAULT_WIDTH - 20)
-        y = 24
-        self.root.geometry(f"{DEFAULT_WIDTH}x{DEFAULT_HEIGHT}+{x}+{y}")
-
-    def _snap_top_right(self) -> None:
-        self.root.update_idletasks()
-        w = max(self.root.winfo_width(), DEFAULT_WIDTH)
-        h = max(self.root.winfo_height(), DEFAULT_HEIGHT)
-        sw = self.root.winfo_screenwidth()
-        x = max(0, sw - w - 16)
-        y = 16
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
-
-    # ------------------------------------------------------------------
-    # Construção da Interface
-    # ------------------------------------------------------------------
-    def _build_ui(self) -> None:
-        self.root.grid_rowconfigure(1, weight=1)
-        self.root.grid_columnconfigure(0, weight=1)
-
-        # === CABEÇALHO ===
-        header = ctk.CTkFrame(
-            self.root,
-            fg_color=BG_SURFACE,
-            corner_radius=0,
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-        )
-        header.grid(row=0, column=0, sticky="ew")
-
-        top_row = ctk.CTkFrame(header, fg_color="transparent")
-        top_row.pack(fill="x", padx=12, pady=(10, 4))
-
-        # Identidade + Status em tempo real
-        title_box = ctk.CTkFrame(top_row, fg_color="transparent")
-        title_box.pack(side="left", fill="y")
-
-        ctk.CTkLabel(
-            title_box,
-            text="Zé",
-            font=ctk.CTkFont(size=18, weight="bold"),
-            text_color=TEXT_PRIMARY,
-        ).pack(side="left")
-
-        status_pill = ctk.CTkFrame(
-            title_box,
-            fg_color=BG_ELEVATED,
-            corner_radius=12,
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-        )
-        status_pill.pack(side="left", padx=(10, 0))
-
-        self._status_dot = ctk.CTkLabel(
-            status_pill,
-            text="●",
-            font=ctk.CTkFont(size=11),
-            text_color=STATUS_COLORS["Pronto"],
-            width=12,
-        )
-        self._status_dot.pack(side="left", padx=(8, 2), pady=2)
-
-        self._status_label = ctk.CTkLabel(
-            status_pill,
-            text="Pronto",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=TEXT_PRIMARY,
-        )
-        self._status_label.pack(side="left", padx=(0, 8), pady=2)
-
-        # Botões de ação do cabeçalho (Fixar + Configurar APIs)
-        actions_box = ctk.CTkFrame(top_row, fg_color="transparent")
-        actions_box.pack(side="right")
-
-        self._pin_btn = ctk.CTkButton(
-            actions_box,
-            text="📌 Fixar",
-            width=72,
-            height=28,
-            corner_radius=8,
-            fg_color=BG_ELEVATED,
-            hover_color="#262E3F",
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(size=11),
-            command=self.toggle_pin,
-        )
-        self._pin_btn.pack(side="left", padx=(0, 6))
-
-        self._mcp_btn = ctk.CTkButton(
-            actions_box,
-            text="MCP",
-            width=46,
-            height=28,
-            corner_radius=8,
-            fg_color=BG_ELEVATED,
-            hover_color="#262E3F",
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self.open_mcp_modal,
-        )
-        self._mcp_btn.pack(side="left", padx=(0, 6))
-
-        self._settings_btn = ctk.CTkButton(
-            actions_box,
-            text="⚙",
-            width=32,
-            height=28,
-            corner_radius=8,
-            fg_color=BG_ELEVATED,
-            hover_color="#262E3F",
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(size=14),
-            command=lambda: self.open_api_modal(),
-        )
-        self._settings_btn.pack(side="left")
-
-        # Linha do seletor dropdown de IA
-        model_row = ctk.CTkFrame(header, fg_color="transparent")
-        model_row.pack(fill="x", padx=12, pady=(2, 6))
-
-        ctk.CTkLabel(
-            model_row,
-            text="IA",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=TEXT_SECONDARY,
-            width=20,
-        ).pack(side="left", padx=(0, 6))
-
-        self._model_var = ctk.StringVar(value="Carregando modelos...")
-        self._model_menu = ctk.CTkOptionMenu(
-            model_row,
-            variable=self._model_var,
-            values=["Carregando modelos..."],
-            height=28,
-            corner_radius=8,
-            fg_color=BG_ELEVATED,
-            button_color="#273146",
-            button_hover_color=ACCENT,
-            dropdown_fg_color=BG_SURFACE,
-            dropdown_hover_color=BG_ELEVATED,
-            dropdown_text_color=TEXT_PRIMARY,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(size=11),
-            command=self._on_model_selected,
-        )
-        self._model_menu.pack(side="left", fill="x", expand=True)
-
-        # Linha compacta do Modo Faz Tudo (inicia automaticamente via root.after ao carregar a UI)
-        fc_row = ctk.CTkFrame(header, fg_color="transparent")
-        fc_row.pack(fill="x", padx=12, pady=(0, 10))
-
-        self._full_control_btn = ctk.CTkButton(
-            fc_row,
-            text="Modo Faz Tudo: OFF",
-            height=28,
-            corner_radius=8,
-            fg_color=BG_ELEVATED,
-            hover_color="#262E3F",
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-            text_color=TEXT_SECONDARY,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self._on_full_control_clicked,
-        )
-        self._full_control_btn.pack(side="left")
-
-        self._mcp_badge = ctk.CTkLabel(
-            fc_row,
-            text="MCP: 0 tools",
-            fg_color="#2A1B14",
-            corner_radius=8,
-            text_color="#FDBA74",
-            font=ctk.CTkFont(size=10, weight="bold"),
-            padx=8,
-            pady=2,
-        )
-
-        self._abort_btn = ctk.CTkButton(
-            fc_row,
-            text="Parar",
-            width=58,
-            height=26,
-            corner_radius=8,
-            fg_color=DANGER,
-            hover_color=DANGER_HOVER,
-            text_color=TEXT_USER,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self._on_abort_action,
-        )
-
-        # === ÁREA DE CHAT ===
-        self._chat_frame = ctk.CTkScrollableFrame(
-            self.root,
-            fg_color=BG_CHAT,
-            corner_radius=0,
-            scrollbar_button_color="#262E3F",
-            scrollbar_button_hover_color="#3B4760",
-        )
-        self._chat_frame.grid(row=1, column=0, sticky="nsew", padx=4, pady=4)
-        self._chat_frame.grid_columnconfigure(0, weight=1)
-
-        # === BARRA INFERIOR ===
-        footer = ctk.CTkFrame(
-            self.root,
-            fg_color=BG_SURFACE,
-            corner_radius=0,
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-        )
-        footer.grid(row=2, column=0, sticky="ew")
-
-        # Linha 1: Campo de texto + Enviar
-        input_row = ctk.CTkFrame(footer, fg_color="transparent")
-        input_row.pack(fill="x", padx=10, pady=(10, 6))
-
-        self._input_entry = ctk.CTkEntry(
-            input_row,
-            height=36,
-            corner_radius=10,
-            placeholder_text="Digite um comando ou pergunte ao Zé...",
-            fg_color=BG_APP,
-            border_color=BORDER_SUBTLE,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(size=12),
-        )
-        self._input_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self._input_entry.bind("<Return>", self._on_send_text)
-
-        self._send_btn = ctk.CTkButton(
-            input_row,
-            text="Enviar",
-            width=68,
-            height=36,
-            corner_radius=10,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            text_color=TEXT_USER,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=self._on_send_text,
-        )
-        self._send_btn.pack(side="right")
-
-        # Linha 2: Gravar Áudio (🎙) + Toggle Escuta "Ei Zé"
-        controls_row = ctk.CTkFrame(footer, fg_color="transparent")
-        controls_row.pack(fill="x", padx=10, pady=(0, 10))
-
-        self._mic_btn = ctk.CTkButton(
-            controls_row,
-            text="🎙 Gravar Áudio",
-            width=132,
-            height=30,
-            corner_radius=8,
-            fg_color=BG_ELEVATED,
-            hover_color="#283247",
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self._on_record_button,
-        )
-        self._mic_btn.pack(side="left")
-
-        self._wake_var = ctk.BooleanVar(value=self._wake_enabled)
-        self._wake_switch = ctk.CTkSwitch(
-            controls_row,
-            text='Escuta "Ei Zé"',
-            variable=self._wake_var,
-            command=self._on_wake_switch_toggled,
-            progress_color=SUCCESS,
-            button_color=TEXT_PRIMARY,
-            button_hover_color="#E2E8F0",
-            fg_color="#2A3347",
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(size=11),
-            switch_width=38,
-            switch_height=20,
-        )
-        self._wake_switch.pack(side="right")
-
-    # ------------------------------------------------------------------
-    # Mensagens do chat e status
-    # ------------------------------------------------------------------
-    def _set_status(self, status: str) -> None:
-        self._current_status = status
-        color = STATUS_COLORS.get(status, TEXT_SECONDARY)
-        self._status_dot.configure(text_color=color)
-        self._status_label.configure(text=status)
-
-    def _compute_wraplength(self) -> int:
-        try:
-            scale = float(ctk.ScalingTracker.get_window_scaling(self.root) or 1.0)
-            if scale <= 0:
-                scale = 1.0
-            raw_w = self.root.winfo_width()
-            logical_w = int(raw_w / scale) if raw_w > 1 else DEFAULT_WIDTH
-            if logical_w < MIN_WIDTH:
-                logical_w = DEFAULT_WIDTH
-        except Exception:
-            logical_w = DEFAULT_WIDTH
-        return max(180, logical_w - 145)
-
-    def _on_window_configure(self, _event: Any = None) -> None:
-        if self._closing:
-            return
-        if self._resize_job is not None:
-            try:
-                self.root.after_cancel(self._resize_job)
-            except Exception:
-                pass
-        self._resize_job = self.root.after(120, self._update_bubble_wraplengths)
-
-    def _update_bubble_wraplengths(self) -> None:
-        self._resize_job = None
-        if self._closing:
-            return
-        wrap = self._compute_wraplength()
-        alive: list[ctk.CTkLabel] = []
-        for lbl in self._bubble_labels:
-            try:
-                if lbl.winfo_exists():
-                    lbl.configure(wraplength=wrap)
-                    alive.append(lbl)
-            except Exception:
-                pass
-        self._bubble_labels = alive
-
-    def _append_message(self, role: str, text: str, meta: str = "") -> None:
-        clean = (text or "").strip()
-        if not clean:
-            return
-
-        now_str = datetime.now().strftime("%H:%M")
-        wrap = self._compute_wraplength()
-
-        container = ctk.CTkFrame(self._chat_frame, fg_color="transparent")
-        container.pack(fill="x", padx=6, pady=4)
-
-        if role == "user":
-            bubble = ctk.CTkFrame(container, fg_color=BG_BUBBLE_USER, corner_radius=12)
-            bubble.pack(anchor="e", padx=(36, 2))
-
-            ctk.CTkLabel(
-                bubble,
-                text=f"Você · {now_str}",
-                font=ctk.CTkFont(size=10, weight="bold"),
-                text_color="#DBEAFE",
-            ).pack(anchor="e", padx=10, pady=(6, 0))
-
-            body = ctk.CTkLabel(
-                bubble,
-                text=clean,
-                justify="left",
-                anchor="w",
-                wraplength=wrap,
-                font=ctk.CTkFont(size=12),
-                text_color=TEXT_USER,
-            )
-            body.pack(anchor="w", padx=10, pady=(2, 8))
-            self._bubble_labels.append(body)
-
-        elif role == "ze":
-            bubble = ctk.CTkFrame(
-                container,
-                fg_color=BG_BUBBLE_ZE,
-                corner_radius=12,
-                border_width=1,
-                border_color=BORDER_SUBTLE,
-            )
-            bubble.pack(anchor="w", padx=(2, 36))
-
-            caption = f"Zé · {now_str}" + (f" · {meta}" if meta else "")
-            ctk.CTkLabel(
-                bubble,
-                text=caption,
-                font=ctk.CTkFont(size=10, weight="bold"),
-                text_color="#60A5FA",
-            ).pack(anchor="w", padx=10, pady=(6, 0))
-
-            body = ctk.CTkLabel(
-                bubble,
-                text=clean,
-                justify="left",
-                anchor="w",
-                wraplength=wrap,
-                font=ctk.CTkFont(size=12),
-                text_color=TEXT_PRIMARY,
-            )
-            body.pack(anchor="w", padx=10, pady=(2, 8))
-            self._bubble_labels.append(body)
-
-        else:
-            pill = ctk.CTkFrame(
-                container,
-                fg_color=BG_BUBBLE_SYS,
-                corner_radius=10,
-                border_width=1,
-                border_color=BORDER_SUBTLE,
-            )
-            pill.pack(anchor="center", padx=14)
-
-            body = ctk.CTkLabel(
-                pill,
-                text=clean,
-                justify="center",
-                wraplength=max(180, wrap - 12),
-                font=ctk.CTkFont(size=11),
-                text_color=TEXT_SECONDARY,
-            )
-            body.pack(padx=10, pady=5)
-            self._bubble_labels.append(body)
-
-        self._message_widgets.append(container)
-        while len(self._message_widgets) > MAX_CHAT_MESSAGES:
-            oldest = self._message_widgets.pop(0)
-            try:
-                oldest.destroy()
-            except Exception:
-                pass
-
-        self.root.after(20, self._scroll_chat_to_bottom)
-
-    def _scroll_chat_to_bottom(self) -> None:
-        if self._closing:
-            return
-        try:
-            self._chat_frame._parent_canvas.yview_moveto(1.0)
-        except Exception:
-            pass
-
-    # ------------------------------------------------------------------
-    # Seletor Multi-IA e Modal de APIs
-    # ------------------------------------------------------------------
-    def _refresh_model_dropdown(self) -> None:
-        models = self.brain.get_available_models(only_configured=False)
-        active = self.brain.get_active_model()
-
-        options: list[str] = []
-        mapping: dict[str, tuple[str, str, bool]] = {}
-        active_label = ""
-
-        for item in models:
-            pid = item["provider"]
-            prov_label = item["provider_label"]
-            model_id = item["model"]
-            configured = bool(item["configured"])
-            suffix = "" if configured else " (configurar API)"
-            display = f"{prov_label} · {model_id}{suffix}"
-            options.append(display)
-            mapping[display] = (pid, model_id, configured)
-            if pid == active.get("provider") and model_id == active.get("model"):
-                active_label = display
-
-        if not options:
-            options = ["Nenhum provedor disponível"]
-
-        self._model_map = mapping
-        self._model_menu.configure(values=options)
-        selected = active_label or options[0]
-        self._current_model_label = selected
-        self._model_var.set(selected)
-
-    def _on_model_selected(self, chosen_label: str) -> None:
-        entry = self._model_map.get(chosen_label)
-        if not entry:
-            return
-        pid, model_id, configured = entry
-
-        if not configured:
-            # Reverte visualmente e abre o modal já focado no provedor escolhido
-            self._model_var.set(self._current_model_label)
-            spec = PROVIDER_SPECS[pid]
-            self._append_message("system", f"Configure {spec.env_key} para ativar {spec.label}.")
-            self.open_api_modal(focus_provider=pid)
-            return
-
-        res = self.brain.set_active_model(pid, model_id, persist=True)
-        if not res.get("ok"):
-            self._model_var.set(self._current_model_label)
-            self._append_message("system", res.get("error", "Não foi possível trocar de modelo."))
-            return
-
-        self._refresh_model_dropdown()
-        self._append_message("system", f"IA ativa: {res['provider_label']} ({res['model']})")
-
-    def open_api_modal(self, focus_provider: str | None = None) -> None:
-        if self._api_modal is not None:
-            try:
-                if self._api_modal.winfo_exists():
-                    self._api_modal.lift()
-                    self._api_modal.focus_force()
-                    return
-            except Exception:
-                self._api_modal = None
-        self._api_modal = ApiKeysModal(self, focus_provider=focus_provider)
-
-    def open_mcp_modal(self) -> None:
-        if self._mcp_modal is not None:
-            try:
-                if self._mcp_modal.winfo_exists():
-                    self._mcp_modal.lift()
-                    self._mcp_modal.focus_force()
-                    return
-            except Exception:
-                self._mcp_modal = None
-        self._mcp_modal = McpConfigModal(self)
-
-    # ------------------------------------------------------------------
-    # Modo Faz Tudo e Bridge MCP (100% assíncrono / thread-safe)
-    # ------------------------------------------------------------------
-    def _render_full_control_ui(self) -> None:
-        if self._full_control_busy:
-            self._full_control_btn.configure(
-                state="disabled",
-                text="Modo Faz Tudo: ...",
-                fg_color="#3B2F2F",
-                hover_color="#3B2F2F",
-                border_color=FULL_CONTROL_BORDER,
-                text_color="#FDBA74",
-            )
-            self._mcp_badge.configure(text="MCP: conectando...")
-            if not self._mcp_badge.winfo_ismapped():
-                self._mcp_badge.pack(side="left", padx=(8, 0))
-            return
-
-        if self._full_control_active:
-            self._full_control_btn.configure(
-                state="normal",
-                text="Modo Faz Tudo: ON",
-                fg_color=FULL_CONTROL_ON,
-                hover_color=FULL_CONTROL_ON_HOVER,
-                border_color=FULL_CONTROL_BORDER,
-                text_color=TEXT_USER,
-            )
-            self._mcp_badge.configure(text=f"MCP: {self._mcp_tool_count} tools")
-            if not self._mcp_badge.winfo_ismapped():
-                self._mcp_badge.pack(side="left", padx=(8, 0))
-            if not self._abort_btn.winfo_ismapped():
-                self._abort_btn.pack(side="right")
-        else:
-            self._full_control_btn.configure(
-                state="normal",
-                text="Modo Faz Tudo: OFF",
-                fg_color=BG_ELEVATED,
-                hover_color="#262E3F",
-                border_color=BORDER_SUBTLE,
-                text_color=TEXT_SECONDARY,
-            )
-            if self._mcp_badge.winfo_ismapped():
-                self._mcp_badge.pack_forget()
-            if self._abort_btn.winfo_ismapped():
-                self._abort_btn.pack_forget()
-
-    def _on_full_control_clicked(self) -> None:
-        if self._closing or self._full_control_busy:
-            return
-        if self._full_control_active:
-            self.set_full_control_async(False)
-        else:
-            self.set_full_control_async(True)
-
-    def set_full_control_async(self, enable: bool) -> None:
-        if self._closing or self._full_control_busy:
-            return
-        self._full_control_busy = True
-        self._render_full_control_ui()
-
-        target = self._enable_full_control_worker if enable else self._disable_full_control_worker
-        threading.Thread(
-            target=target,
-            name="ze-full-control-on" if enable else "ze-full-control-off",
+        self._dictation_stop = threading.Event()
+        self._dictation_cancel = threading.Event()
+
+        self._confirm_lock = threading.Lock()
+        self._pending_confirms: dict[str, tuple[threading.Event, list[bool]]] = {}
+
+        self._sessions_lock = threading.Lock()
+        self._sessions: list[dict[str, Any]] = []
+        self._active_session_id: str | None = None
+
+        self._event_thread = threading.Thread(
+            target=self._event_dispatch_loop,
+            name="ZeEventDispatcher",
             daemon=True,
-        ).start()
+        )
+        self._event_thread.start()
 
-    def reconnect_mcp_async(self) -> None:
-        if self._closing or self._full_control_busy:
-            return
-        self._full_control_busy = True
-        self._render_full_control_ui()
-        threading.Thread(
-            target=self._reconnect_mcp_worker,
-            name="ze-mcp-reconnect",
-            daemon=True,
-        ).start()
-
-    def _enable_full_control_worker(self) -> None:
-        with self._full_control_lock:
-            try:
-                self.brain.enable_full_control_mode()
-                status = self.brain.get_mcp_status()
-            except Exception as exc:
-                log.exception("Erro ao ativar Modo Faz Tudo")
-                self._full_control_active = False
-                self._full_control_busy = False
-                self._mcp_tool_count = 0
-                self._ui(self._render_full_control_ui)
-                self._ui(self._update_tray_visuals)
-                self._ui(
-                    self._append_message,
-                    "system",
-                    f"Falha ao ativar Modo Faz Tudo: {type(exc).__name__}: {exc}",
-                )
-                return
-
-            connected = status.get("connected_servers") or []
-            errors = status.get("errors") or {}
-            tool_count = int(status.get("tool_count", 0))
-
-            self._full_control_active = True
-            self._full_control_busy = False
-            self._mcp_tool_count = tool_count
-
-            msg = (
-                f"Modo Faz Tudo ATIVADO: {len(connected)} servidor(es) MCP e {tool_count} ferramenta(s) conectada(s). "
-                "Refatoração ativa de código liberada."
-            )
-            error_details: list[str] = []
-            if errors:
-                for srv_name, reason in sorted(errors.items()):
-                    log.error("Falha ao conectar servidor MCP '%s': %s", srv_name, reason)
-                    error_details.append(f"{srv_name}: {reason}")
-
-            self._ui(self._render_full_control_ui)
-            self._ui(self._update_tray_visuals)
-            self._ui(self._append_message, "system", msg)
-            if error_details:
-                self._ui(
-                    self._append_message,
-                    "system",
-                    "Aviso MCP — falha ao conectar: " + " | ".join(error_details),
-                )
-
-    def _disable_full_control_worker(self) -> None:
-        with self._full_control_lock:
-            try:
-                self.brain.disable_full_control_mode()
-            except Exception as exc:
-                log.exception("Erro ao desativar Modo Faz Tudo")
-                self._ui(
-                    self._append_message,
-                    "system",
-                    f"Aviso ao encerrar Modo Faz Tudo: {type(exc).__name__}: {exc}",
-                )
-            finally:
-                self._full_control_active = False
-                self._full_control_busy = False
-                self._mcp_tool_count = 0
-
-            self._ui(self._render_full_control_ui)
-            self._ui(self._update_tray_visuals)
-            self._ui(
-                self._append_message,
-                "system",
-                "Modo Faz Tudo DESATIVADO. Servidores MCP encerrados com segurança.",
-            )
-
-    def _reconnect_mcp_worker(self) -> None:
-        with self._full_control_lock:
-            try:
-                if self._full_control_active or getattr(self.brain, "full_control_mode", False):
-                    self.brain.disable_full_control_mode()
-                self.brain.enable_full_control_mode()
-                status = self.brain.get_mcp_status()
-            except Exception as exc:
-                log.exception("Erro ao reconectar servidores MCP")
-                self._full_control_active = False
-                self._full_control_busy = False
-                self._mcp_tool_count = 0
-                self._ui(self._render_full_control_ui)
-                self._ui(self._update_tray_visuals)
-                self._ui(
-                    self._append_message,
-                    "system",
-                    f"Erro ao reconectar MCP: {type(exc).__name__}: {exc}",
-                )
-                return
-
-            connected = status.get("connected_servers") or []
-            errors = status.get("errors") or {}
-            tool_count = int(status.get("tool_count", 0))
-
-            self._full_control_active = True
-            self._full_control_busy = False
-            self._mcp_tool_count = tool_count
-
-            msg = (
-                f"MCP reconectado: {len(connected)} servidor(es) e {tool_count} ferramenta(s) ativa(s). "
-                "Refatoração ativa de código liberada."
-            )
-            error_details: list[str] = []
-            if errors:
-                for srv_name, reason in sorted(errors.items()):
-                    log.error("Falha ao reconectar servidor MCP '%s': %s", srv_name, reason)
-                    error_details.append(f"{srv_name}: {reason}")
-
-            self._ui(self._render_full_control_ui)
-            self._ui(self._update_tray_visuals)
-            self._ui(self._append_message, "system", msg)
-            if error_details:
-                self._ui(
-                    self._append_message,
-                    "system",
-                    "Aviso MCP — falha ao reconectar: " + " | ".join(error_details),
-                )
-
-    def _on_abort_action(self) -> None:
-        if self._closing:
+    # ------------------------------------------------------------------
+    # Emissão centralizada e segura Python -> Frontend (`window.__zeEvent`)
+    # ------------------------------------------------------------------
+    def _emit_event(self, event_name: str, payload: dict[str, Any]) -> None:
+        if self._is_shutting_down:
             return
         try:
-            self.brain.abort_current_action()
-        except Exception as exc:
-            log.exception("Erro ao abortar ação atual")
-            self._append_message("system", f"Erro ao interromper ação: {exc}")
-            return
-        try:
-            self.voice.tts.stop()
+            encoded_event = json.dumps(str(event_name))
+            encoded_payload = json.dumps(payload if payload is not None else {}, default=str)
         except Exception:
-            pass
-        self._set_status(self._idle_status())
-        self._append_message("system", "Ação atual interrompida imediatamente.")
-
-    def _on_api_keys_saved(self, updated_keys: list[str], focus_provider: str | None = None) -> None:
-        # Atualiza provider manager, config em memória e cliente Whisper STT sem reiniciar
-        self.brain.providers.refresh_from_environ()
-
-        for attr, pid in (
-            ("gemini_api_key", "gemini"),
-            ("groq_api_key", "groq"),
-            ("openai_api_key", "openai"),
-            ("deepseek_api_key", "deepseek"),
-            ("openrouter_api_key", "openrouter"),
-        ):
-            try:
-                object.__setattr__(self.config, attr, self.brain.providers.get_api_key(pid))
-            except Exception:
-                pass
-        self.voice.stt.api_key = self.brain.providers.get_api_key("groq")
-
-        if focus_provider and self.brain.providers.get_api_key(focus_provider):
-            self.brain.set_active_model(focus_provider, persist=True)
-
-        self._refresh_model_dropdown()
-        names = ", ".join(updated_keys)
-        self._append_message("system", f"Chaves atualizadas no .env e modelos recarregados ({names}).")
-
-    # ------------------------------------------------------------------
-    # Fixar no canto / Sempre no topo
-    # ------------------------------------------------------------------
-    def toggle_pin(self) -> None:
-        self._is_pinned = not self._is_pinned
-        self.root.attributes("-topmost", self._is_pinned)
-        if self._is_pinned:
-            self._snap_top_right()
-            self._pin_btn.configure(
-                text="📌 Fixado",
-                fg_color=ACCENT,
-                hover_color=ACCENT_HOVER,
-                border_color=ACCENT,
-                text_color=TEXT_USER,
-            )
-        else:
-            self._pin_btn.configure(
-                text="📌 Fixar",
-                fg_color=BG_ELEVATED,
-                hover_color="#262E3F",
-                border_color=BORDER_SUBTLE,
-                text_color=TEXT_PRIMARY,
-            )
-
-    # ------------------------------------------------------------------
-    # Envio de texto e processamento no Cérebro (worker thread)
-    # ------------------------------------------------------------------
-    def _on_send_text(self, _event: Any = None) -> None:
-        text = self._input_entry.get().strip()
-        if not text or self._closing:
+            log.exception("Falha ao serializar payload JSON do evento '%s'", event_name)
             return
-        self._input_entry.delete(0, "end")
-        self._append_message("user", text)
 
-        threading.Thread(
-            target=self._process_command_worker,
-            args=(text, False),
-            name="ze-text-brain",
-            daemon=True,
-        ).start()
+        script = "window.__zeEvent && window.__zeEvent(" + encoded_event + ", " + encoded_payload + ");"
+        self._event_queue.put((event_name, script))
 
-    def _process_command_worker(self, command: str, is_voice: bool = False) -> None:
-        with self._brain_lock:
-            if self._shutdown_event.is_set():
-                return
-            self._ui(self._set_status, "Pensando...")
+    def _event_dispatch_loop(self) -> None:
+        while not self._is_shutting_down:
+            if not self._window_ready.wait(timeout=0.25):
+                continue
             try:
-                reply = self.brain.process(command, is_voice=is_voice)
+                item = self._event_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            event_name, script = item
+            win = self._window
+            if win is None or self._is_shutting_down:
+                continue
+            try:
+                win.evaluate_js(script)
             except Exception as exc:
-                log.exception("Erro ao processar comando no ZeBrain")
-                self._ui(self._set_status, "Erro")
-                self._ui(self._append_message, "system", f"Erro no cérebro: {type(exc).__name__}: {exc}")
-                time.sleep(1.0)
-                self._ui(self._set_status, self._idle_status())
-                return
-
-            if reply.text:
-                route_tag = reply.route if reply.route not in ("", "local") else ""
-                self._ui(self._append_message, "ze", reply.text, route_tag)
-
-                if self.voice.tts.enabled and not self._shutdown_event.is_set():
-                    self._ui(self._set_status, "Falando...")
-                    try:
-                        self.voice.speak(reply.text)
-                    except Exception as exc:
-                        log.exception("Erro ao reproduzir TTS no painel")
-                        self._ui(self._append_message, "system", f"Falha no TTS: {exc}")
-
-            self._ui(self._set_status, self._idle_status())
-            if reply.should_exit:
-                self._ui(self.quit_app)
+                if not self._is_shutting_down:
+                    log.warning("Falha ao despachar evento '%s' via evaluate_js: %s", event_name, exc)
 
     def _idle_status(self) -> str:
-        if self._manual_recording:
-            return "Ouvindo..."
-        return "Pronto"
+        return "listening" if self.is_wake_active() else "ready"
 
-    # ------------------------------------------------------------------
-    # Gravação de áudio sob demanda (botão 🎙)
-    # ------------------------------------------------------------------
-    def _on_record_button(self) -> None:
-        if self._closing:
-            return
-
-        if self._manual_recording:
-            if self._manual_record_stop is not None:
-                self._manual_record_stop.set()
-            return
-
-        self._manual_recording = True
-        stop_evt = threading.Event()
-        self._manual_record_stop = stop_evt
-        self._mic_btn.configure(
-            text="⏹ Parar",
-            fg_color=DANGER,
-            hover_color=DANGER_HOVER,
-            border_color=DANGER,
-            text_color=TEXT_USER,
+    def _set_status(self, status: str) -> None:
+        self._status = status
+        self._emit_event(
+            "status",
+            {
+                "status": status,
+                "busy": self._is_busy,
+                "recording": self._recording_manual,
+                "wake_active": self.is_wake_active(),
+                "active_request_id": self._active_request_id,
+            },
         )
-        self._set_status("Ouvindo...")
 
+    def _build_mcp_payload(self) -> dict[str, Any]:
+        st = dict(self.brain.get_mcp_status() or {})
+        with self._mcp_lock:
+            st["pending"] = self._mcp_pending
+            st["transition"] = self._mcp_transition
+        st["full_control_mode"] = bool(self.brain.full_control_mode)
+        return st
+
+    def _emit_mcp_state(self) -> None:
+        self._emit_event("mcp", self._build_mcp_payload())
+
+    def _emit_models_state(self) -> None:
+        self._emit_event(
+            "models",
+            {
+                "active_model": self.brain.get_active_model(),
+                "models": self.brain.get_available_models(only_configured=False),
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Conversas da sessão atual (somente em memória, nunca em disco)
+    # ------------------------------------------------------------------
+    def _find_session_unlocked(self, session_id: str | None) -> dict[str, Any] | None:
+        if not session_id:
+            return None
+        for conv in self._sessions:
+            if conv["id"] == session_id:
+                return conv
+        return None
+
+    def _serialize_sessions_payload_unlocked(self) -> dict[str, Any]:
+        return {
+            "active_id": self._active_session_id,
+            "sessions": [
+                {
+                    "id": conv["id"],
+                    "title": conv["title"],
+                    "message_count": len(conv["messages"]),
+                }
+                for conv in self._sessions
+            ],
+        }
+
+    def _save_active_brain_history_unlocked(self) -> None:
+        active = self._find_session_unlocked(self._active_session_id)
+        if active is not None:
+            active["brain_history"] = self.brain.get_history_snapshot()
+
+    def _record_user_message(self, text: str, time_label: str, source: str) -> str:
+        with self._sessions_lock:
+            conv = self._find_session_unlocked(self._active_session_id)
+            if conv is None:
+                conv = {
+                    "id": f"conv-{uuid.uuid4().hex[:8]}",
+                    "title": _make_conversation_title(text),
+                    "messages": [],
+                    "brain_history": [],
+                }
+                self._sessions.insert(0, conv)
+                if len(self._sessions) > MAX_SESSION_CONVERSATIONS:
+                    del self._sessions[MAX_SESSION_CONVERSATIONS:]
+                self._active_session_id = conv["id"]
+            conv["messages"].append(
+                {
+                    "role": "user",
+                    "text": text,
+                    "time": time_label,
+                    "source": source,
+                }
+            )
+            session_id = conv["id"]
+            payload = self._serialize_sessions_payload_unlocked()
+        self._emit_event("sessions", payload)
+        return session_id
+
+    def _record_assistant_message(
+        self,
+        session_id: str | None,
+        request_id: str,
+        text: str,
+        time_label: str,
+        model: str = "",
+        status: str = "ok",
+    ) -> None:
+        with self._sessions_lock:
+            conv = self._find_session_unlocked(session_id or self._active_session_id)
+            if conv is None:
+                return
+            conv["messages"].append(
+                {
+                    "role": "assistant",
+                    "request_id": request_id,
+                    "text": text,
+                    "time": time_label,
+                    "model": model,
+                    "status": status,
+                }
+            )
+            if conv["id"] == self._active_session_id:
+                conv["brain_history"] = self.brain.get_history_snapshot()
+
+    def start_new_conversation(self) -> dict[str, Any]:
+        try:
+            with self._sessions_lock:
+                active = self._find_session_unlocked(self._active_session_id)
+                if active is None and not self._is_busy and not self._recording_manual:
+                    payload = self._serialize_sessions_payload_unlocked()
+                    return {"ok": True, "already_empty": True, **payload}
+
+            if self._is_busy or self._recording_manual:
+                self.cancel_current_action()
+
+            with self._sessions_lock:
+                self._save_active_brain_history_unlocked()
+                self._active_session_id = None
+                self.brain.set_history([])
+                payload = self._serialize_sessions_payload_unlocked()
+
+            self._emit_event("sessions", payload)
+            self._emit_event("conversation_cleared", {})
+            return {"ok": True, "already_empty": False, **payload}
+        except Exception as exc:
+            log.exception("Falha ao iniciar nova conversa")
+            return {"ok": False, "error": f"Erro ao iniciar nova conversa: {exc}"}
+
+    def select_conversation(self, session_id: str) -> dict[str, Any]:
+        target_id = (session_id or "").strip()
+        if not target_id:
+            return {"ok": False, "error": "Identificador de conversa inválido."}
+
+        try:
+            with self._sessions_lock:
+                if target_id == self._active_session_id:
+                    active = self._find_session_unlocked(target_id)
+                    if active is None:
+                        return {"ok": False, "error": "Conversa não encontrada na sessão atual."}
+                    payload = self._serialize_sessions_payload_unlocked()
+                    return {
+                        "ok": True,
+                        "unchanged": True,
+                        "conversation": {
+                            "id": active["id"],
+                            "title": active["title"],
+                            "messages": list(active["messages"]),
+                        },
+                        **payload,
+                    }
+
+            if self._is_busy or self._recording_manual:
+                self.cancel_current_action()
+
+            with self._sessions_lock:
+                target = self._find_session_unlocked(target_id)
+                if target is None:
+                    log.warning("Tentativa de selecionar conversa inexistente: %s", target_id)
+                    return {"ok": False, "error": "Conversa não encontrada na sessão atual."}
+
+                self._save_active_brain_history_unlocked()
+                self._active_session_id = target["id"]
+                self.brain.set_history(target["brain_history"])
+                conv_copy = {
+                    "id": target["id"],
+                    "title": target["title"],
+                    "messages": list(target["messages"]),
+                }
+                payload = self._serialize_sessions_payload_unlocked()
+
+            self._emit_event("sessions", payload)
+            return {"ok": True, "unchanged": False, "conversation": conv_copy, **payload}
+        except Exception as exc:
+            log.exception("Falha ao alternar para conversa '%s'", target_id)
+            return {"ok": False, "error": f"Não foi possível restaurar a conversa: {exc}"}
+
+    def delete_conversation(self, session_id: str) -> dict[str, Any]:
+        target_id = (session_id or "").strip()
+        if not target_id:
+            return {"ok": False, "error": "Identificador de conversa inválido."}
+
+        try:
+            was_active = False
+            with self._sessions_lock:
+                idx = next((i for i, c in enumerate(self._sessions) if c["id"] == target_id), -1)
+                if idx < 0:
+                    log.warning("Tentativa de remover conversa inexistente: %s", target_id)
+                    return {"ok": False, "error": "Conversa não encontrada na sessão atual."}
+                was_active = self._active_session_id == target_id
+
+            if was_active and (self._is_busy or self._recording_manual):
+                self.cancel_current_action()
+
+            with self._sessions_lock:
+                self._sessions = [c for c in self._sessions if c["id"] != target_id]
+                if was_active:
+                    self._active_session_id = None
+                    self.brain.set_history([])
+                payload = self._serialize_sessions_payload_unlocked()
+
+            self._emit_event("sessions", payload)
+            if was_active:
+                self._emit_event("conversation_cleared", {})
+            return {"ok": True, "deleted_id": target_id, "was_active": was_active, **payload}
+        except Exception as exc:
+            log.exception("Falha ao remover conversa '%s'", target_id)
+            return {"ok": False, "error": f"Não foi possível remover a conversa: {exc}"}
+
+    # ------------------------------------------------------------------
+    # Snapshot inicial e preferências de janela / modelo
+    # ------------------------------------------------------------------
+    def build_state_snapshot(self) -> dict[str, Any]:
+        with self._sessions_lock:
+            sessions_payload = self._serialize_sessions_payload_unlocked()
+            active = self._find_session_unlocked(self._active_session_id)
+            active_messages = list(active["messages"]) if active is not None else []
+        return {
+            "status": self._status,
+            "busy": self._is_busy,
+            "recording": self._recording_manual,
+            "always_on_top": self._always_on_top,
+            "wake_active": self.is_wake_active(),
+            "active_request_id": self._active_request_id,
+            "active_model": self.brain.get_active_model(),
+            "models": self.brain.get_available_models(only_configured=False),
+            "mcp": self._build_mcp_payload(),
+            "sessions": sessions_payload["sessions"],
+            "active_session_id": sessions_payload["active_id"],
+            "active_messages": active_messages,
+        }
+
+    def select_model(self, provider: str, model: str) -> dict[str, Any]:
+        res = self.brain.set_active_model(provider=provider, model=model, persist=True)
+        self._emit_models_state()
+        return res
+
+    def set_always_on_top(self, enabled: bool) -> dict[str, Any]:
+        target = bool(enabled)
+        previous = self._always_on_top
+        try:
+            if self._window is not None:
+                _apply_native_always_on_top(self._window, target)
+            self._always_on_top = target
+            update_settings_section("window", {"always_on_top": self._always_on_top})
+            self._emit_event("window", {"always_on_top": self._always_on_top})
+            return {"ok": True, "always_on_top": self._always_on_top}
+        except Exception as exc:
+            log.exception("Falha ao alterar 'Fixar no topo' para %s", target)
+            self._always_on_top = previous
+            self._emit_event("window", {"always_on_top": self._always_on_top})
+            return {
+                "ok": False,
+                "always_on_top": self._always_on_top,
+                "error": f"Não foi possível alterar 'Fixar no topo': {exc}",
+            }
+
+    def toggle_always_on_top(self) -> dict[str, Any]:
+        return self.set_always_on_top(not self._always_on_top)
+
+    # ------------------------------------------------------------------
+    # Modo Faz Tudo (toggle assíncrono com bloqueio de clique duplo)
+    # ------------------------------------------------------------------
+    def _run_mcp_transition(self, enable: bool, is_startup: bool = False) -> dict[str, Any]:
+        with self._mcp_lock:
+            if self._mcp_pending:
+                return {"ok": False, "pending": True, "error": "Transição do Modo Faz Tudo já em andamento."}
+            self._mcp_pending = True
+            self._mcp_transition = "connecting" if enable else "disconnecting"
+
+        self._emit_mcp_state()
+
+        def _worker() -> None:
+            toast_level = "info"
+            toast_msg = ""
+            try:
+                if enable:
+                    st = self.brain.enable_full_control_mode()
+                    tools = int(st.get("tool_count") or 0)
+                    mcp_errors = _extract_mcp_errors(st)
+                    if mcp_errors:
+                        toast_level = "error"
+                        toast_msg = f"Modo Faz Tudo ativo ({tools} tools), com alerta MCP: {mcp_errors[0]}"
+                    elif not is_startup:
+                        toast_level = "success"
+                        toast_msg = f"Modo Faz Tudo ativado · {tools} ferramenta(s) pronta(s)."
+                else:
+                    self.brain.disable_full_control_mode()
+                    toast_level = "info"
+                    toast_msg = "Modo Faz Tudo desativado."
+            except Exception as exc:
+                log.exception("Falha ao alternar Modo Faz Tudo (enable=%s)", enable)
+                if enable:
+                    self.brain.full_control_mode = False
+                toast_level = "error"
+                toast_msg = f"Falha no Modo Faz Tudo: {exc}"
+            finally:
+                with self._mcp_lock:
+                    self._mcp_pending = False
+                    self._mcp_transition = "idle"
+                self._emit_mcp_state()
+                if toast_msg and not self._is_shutting_down:
+                    self._emit_event("toast", {"level": toast_level, "message": toast_msg})
+
+        threading.Thread(target=_worker, name="ZeMCPWorker", daemon=True).start()
+        return {"ok": True, "pending": True, "target": enable}
+
+    def toggle_full_control(self) -> dict[str, Any]:
+        target = not bool(self.brain.full_control_mode)
+        return self._run_mcp_transition(target, is_startup=False)
+
+    def reconnect_mcp(self) -> dict[str, Any]:
+        return self._run_mcp_transition(True, is_startup=False)
+
+    # ------------------------------------------------------------------
+    # Apps & Projetos
+    # ------------------------------------------------------------------
+    def list_apps_projects(self) -> dict[str, Any]:
+        return {"ok": True, "items": load_settings().get("apps_projects") or []}
+
+    def save_app_project(self, entry: dict[str, Any]) -> dict[str, Any]:
+        try:
+            saved = upsert_app_project(entry)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        self.brain._clear_cache()
+        return {"ok": True, "item": saved, "items": load_settings().get("apps_projects") or []}
+
+    def delete_app_project(self, project_id: str) -> dict[str, Any]:
+        removed = delete_app_project(project_id)
+        if not removed:
+            return {"ok": False, "error": "Item não encontrado."}
+        self.brain._clear_cache()
+        return {"ok": True, "items": load_settings().get("apps_projects") or []}
+
+    def open_app_project(self, project_id: str) -> dict[str, Any]:
+        item = find_app_project(project_id)
+        if item is None:
+            return {"ok": False, "error": "App/projeto não encontrado."}
+        return self.brain.toolkit.open_app(item["id"])
+
+    # ------------------------------------------------------------------
+    # MCP & Ferramentas
+    # ------------------------------------------------------------------
+    def _mcp_config_path(self) -> Path:
+        if hasattr(self.brain.toolkit, "mcp_bridge"):
+            return Path(self.brain.toolkit.mcp_bridge.config_path)
+        return DEFAULT_MCP_CONFIG_PATH
+
+    def get_mcp_panel_data(self) -> dict[str, Any]:
+        cfg_path = self._mcp_config_path()
+        settings = load_settings()
+        return {
+            "ok": True,
+            "auto_connect": bool(settings["mcp"]["auto_connect"]),
+            "config_path": str(cfg_path),
+            "config_json": read_mcp_config_text(cfg_path),
+            "status": self._build_mcp_payload(),
+        }
+
+    def set_mcp_auto_connect(self, enabled: bool) -> dict[str, Any]:
+        self._auto_connect_mcp = bool(enabled)
+        update_settings_section("mcp", {"auto_connect": self._auto_connect_mcp})
+        return {"ok": True, "auto_connect": self._auto_connect_mcp}
+
+    def save_mcp_config_json(self, json_text: str) -> dict[str, Any]:
+        cfg_path = self._mcp_config_path()
+        res = save_mcp_config(json_text, config_path=cfg_path)
+        if res.get("ok"):
+            self._emit_mcp_state()
+        return res
+
+    # ------------------------------------------------------------------
+    # Configurações (Provedores, Voz & Personalidade)
+    # ------------------------------------------------------------------
+    def _build_providers_snapshot(self) -> list[dict[str, Any]]:
+        self.brain.providers.refresh_from_environ()
+        providers: list[dict[str, Any]] = []
+        for pid in PROVIDER_ORDER:
+            spec = PROVIDER_SPECS[pid]
+            key_val = self.brain.providers.get_api_key(pid)
+            providers.append(
+                {
+                    "id": pid,
+                    "label": spec.label,
+                    "env_key": spec.env_key,
+                    "configured": bool(key_val),
+                    "api_key": key_val,
+                    "default_model": self.brain.providers.get_provider_model(pid),
+                }
+            )
+        return providers
+
+    def get_settings_data(self) -> dict[str, Any]:
+        settings = load_settings()
+        return {
+            "ok": True,
+            "settings": settings,
+            "wake_active": self.is_wake_active(),
+            "always_on_top": self._always_on_top,
+            "providers": self._build_providers_snapshot(),
+        }
+
+    def save_provider_key(self, provider: str, api_key: str) -> dict[str, Any]:
+        pid = (provider or "").strip().lower()
+        clean_key = (api_key or "").strip()
+        res = save_api_key(pid, clean_key, env_path=self.brain.providers.env_path)
+        if not res.get("ok"):
+            return res
+
+        cfg_attr = f"{pid}_api_key"
+        if hasattr(self.config, cfg_attr):
+            try:
+                setattr(self.config, cfg_attr, clean_key)
+            except Exception:
+                object.__setattr__(self.config, cfg_attr, clean_key)
+
+        self.brain.providers.refresh_from_environ()
+        self._emit_models_state()
+        return {
+            "ok": True,
+            "provider": pid,
+            "configured": bool(clean_key),
+            "providers": self._build_providers_snapshot(),
+        }
+
+    def update_voice_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        allowed = {k: bool(v) for k, v in (updates or {}).items() if k in {"wake_on_startup", "tts_enabled", "muted"}}
+        saved = update_settings_section("voice", allowed)
+        voice_cfg = saved["voice"]
+
+        tts_active = bool(voice_cfg["tts_enabled"] and not voice_cfg["muted"])
+        self.voice.tts.enabled = tts_active
+        if not tts_active:
+            self.voice.tts.stop()
+
+        if "wake_on_startup" in allowed:
+            self._wake_desired = bool(voice_cfg["wake_on_startup"])
+            if self._wake_desired:
+                self._start_wake_loop()
+            else:
+                self._stop_wake_loop()
+            self._set_status(self._idle_status())
+
+        return {
+            "ok": True,
+            "voice": voice_cfg,
+            "wake_active": self.is_wake_active(),
+        }
+
+    def save_personality(self, custom_instructions: str) -> dict[str, Any]:
+        saved = update_settings_section("personality", {"custom_instructions": custom_instructions or ""})
+        self.brain._clear_cache()
+        return {"ok": True, "personality": saved["personality"]}
+
+    # ------------------------------------------------------------------
+    # Cancelamento Global (`cancel_current_action`)
+    # ------------------------------------------------------------------
+    def _is_turn_current(self, turn_seq: int) -> bool:
+        with self._turn_lock:
+            return not self._is_shutting_down and self._turn_seq == turn_seq
+
+    def _abort_pending_confirmations(self, emit: bool = True) -> None:
+        had_pending = False
+        with self._confirm_lock:
+            for event, holder in self._pending_confirms.values():
+                holder[0] = False
+                event.set()
+                had_pending = True
+            self._pending_confirms.clear()
+        if had_pending and emit:
+            self._emit_event("confirm_cancelled", {})
+
+    def cancel_current_action(self) -> dict[str, Any]:
+        with self._turn_lock:
+            cancelled_req_id = self._active_request_id
+            was_recording = self._recording_manual
+            self._turn_seq += 1
+            self._active_request_id = None
+            self._is_busy = False
+            self._recording_manual = False
+
+        self._dictation_cancel.set()
+        self._dictation_stop.set()
+        self._abort_pending_confirmations()
+        self.voice.tts.stop()
+        self.brain.abort_current_action()
+
+        if was_recording:
+            self._emit_event("voice_dictation", {"state": "idle"})
+        if cancelled_req_id:
+            now_str = _now_time()
+            self._record_assistant_message(
+                self._active_session_id,
+                cancelled_req_id,
+                "Ação cancelada.",
+                now_str,
+                status="cancelled",
+            )
+            self._emit_event(
+                "chat_cancelled",
+                {
+                    "request_id": cancelled_req_id,
+                    "text": "Ação cancelada.",
+                    "time": now_str,
+                },
+            )
+        self._set_status(self._idle_status())
+        return {"ok": True, "cancelled_request_id": cancelled_req_id}
+
+    # ------------------------------------------------------------------
+    # Chat Assíncrono com `request_id`, progresso em tempo real e timeout
+    # ------------------------------------------------------------------
+    def _allocate_turn(self, preferred_request_id: str | None = None) -> tuple[int, str] | None:
+        with self._turn_lock:
+            if self._is_busy or self._recording_manual:
+                return None
+            self._turn_seq += 1
+            turn_seq = self._turn_seq
+            req_id = (preferred_request_id or "").strip() or f"req-{turn_seq}-{uuid.uuid4().hex[:6]}"
+            self._active_request_id = req_id
+            self._is_busy = True
+            return turn_seq, req_id
+
+    def submit_text_message(self, raw_text: str, client_request_id: str | None = None) -> dict[str, Any]:
+        text = (raw_text or "").strip()
+        if not text:
+            return {"ok": False, "error": "Mensagem vazia."}
+
+        allocated = self._allocate_turn(client_request_id)
+        if allocated is None:
+            return {"ok": False, "error": "Aguarde a ação atual terminar ou clique em Parar."}
+
+        turn_seq, req_id = allocated
+        session_id = self._record_user_message(text, _now_time(), "text")
         threading.Thread(
-            target=self._manual_record_worker,
-            args=(stop_evt,),
-            name="ze-manual-mic",
+            target=self._execute_turn_worker,
+            args=(turn_seq, req_id, text, False, session_id),
+            name=f"ZeChat-{turn_seq}",
             daemon=True,
         ).start()
+        return {"ok": True, "request_id": req_id}
 
-    def _manual_record_worker(self, stop_evt: threading.Event) -> None:
-        resume_wake = False
-        try:
-            # Pausa temporariamente o wake word para liberar o microfone sem disputa
-            if self._wake_enabled and self._wake_session_stop is not None:
-                resume_wake = True
-                self._stop_wake_worker(wait_timeout=1.5)
-
-            with self._mic_lock:
-                if self._shutdown_event.is_set() or stop_evt.is_set():
-                    return
-
-                self._ui(self._set_status, "Ouvindo...")
-                try:
-                    self.voice.tts.play_chime(740.0, 0.08)
-                except Exception:
-                    pass
-                time.sleep(0.18)
-
-                wav = self.voice.listener.record_utterance(
-                    max_duration_sec=10.0,
-                    silence_duration_sec=0.95,
-                    min_speech_duration_sec=0.35,
-                    wait_for_speech_timeout_sec=8.0,
-                    stop_event=stop_evt,
-                )
-
-            if not wav:
-                self._ui(self._append_message, "system", "Nenhuma fala captada pelo microfone.")
+    def _on_turn_timeout(self, turn_seq: int, req_id: str, session_id: str | None = None) -> None:
+        with self._turn_lock:
+            if self._is_shutting_down or self._turn_seq != turn_seq:
                 return
+            self._turn_seq += 1
+            self._active_request_id = None
+            self._is_busy = False
 
-            self._ui(self._set_status, "Pensando...")
-            transcript = self.voice._transcribe_command(wav, context="UI-Mic")
-            if not transcript:
-                self._ui(self._append_message, "system", "Não consegui transcrever o áudio.")
-                return
-
-            woke, rem = extract_wake_command(transcript, self.config.wake_words)
-            cmd = rem if (woke and rem) else transcript
-            if is_meaningless_utterance(cmd):
-                self._ui(self._append_message, "system", f"Áudio ignorado (ruído): '{transcript}'")
-                return
-
-            self._ui(self._append_message, "user", cmd)
-            self._process_command_worker(cmd, is_voice=True)
-
-        except Exception as exc:
-            log.exception("Erro na gravação de áudio sob demanda")
-            self._ui(self._set_status, "Erro")
-            self._ui(self._append_message, "system", f"Erro no microfone: {type(exc).__name__}: {exc}")
-        finally:
-            self._manual_recording = False
-            self._manual_record_stop = None
-            self._ui(self._reset_mic_button)
-            self._ui(self._set_status, "Pronto")
-            if resume_wake and self._wake_enabled and not self._shutdown_event.is_set():
-                self._start_wake_worker()
-
-    def _reset_mic_button(self) -> None:
-        self._mic_btn.configure(
-            text="🎙 Gravar Áudio",
-            fg_color=BG_ELEVATED,
-            hover_color="#283247",
-            border_color=BORDER_SUBTLE,
-            text_color=TEXT_PRIMARY,
+        log.error("Timeout de %.0fs atingido ao processar requisição %s", CHAT_WORKER_TIMEOUT_SEC, req_id)
+        self._abort_pending_confirmations()
+        self.voice.tts.stop()
+        self.brain.abort_current_action()
+        err_msg = (
+            f"Tempo limite excedido ({int(CHAT_WORKER_TIMEOUT_SEC)}s) ao aguardar o modelo ou ferramenta. "
+            "Tente novamente."
         )
+        now_str = _now_time()
+        self._record_assistant_message(session_id, req_id, err_msg, now_str, status="error")
+        self._emit_event(
+            "chat_error",
+            {
+                "request_id": req_id,
+                "error": err_msg,
+                "time": now_str,
+            },
+        )
+        self._set_status(self._idle_status())
 
-    # ------------------------------------------------------------------
-    # Escuta em segundo plano ("Ei Zé" ON/OFF)
-    # ------------------------------------------------------------------
-    def _on_wake_switch_toggled(self) -> None:
-        desired = bool(self._wake_var.get())
-        self.set_wake_listening(desired)
-
-    def set_wake_listening(self, enabled: bool) -> None:
-        self._wake_enabled = bool(enabled)
-        self._wake_var.set(self._wake_enabled)
-        self._update_tray_visuals()
-
-        if self._wake_enabled:
-            if not self._manual_recording:
-                self._start_wake_worker()
-            self._append_message("system", 'Escuta "Ei Zé" ativada em segundo plano.')
+    def _emit_turn_progress(self, turn_seq: int, req_id: str, stage: str, detail: str) -> None:
+        if not self._is_turn_current(turn_seq):
+            return
+        if stage == "tool":
+            label = f"Executando ferramenta: {_format_tool_label(detail)}..."
+        elif stage == "generating":
+            label = "Gerando resposta..."
         else:
-            threading.Thread(
-                target=self._stop_wake_worker,
-                args=(1.2,),
-                name="ze-wake-stop",
-                daemon=True,
-            ).start()
-            self._append_message("system", 'Escuta "Ei Zé" pausada.')
-
-    def _start_wake_worker(self) -> None:
-        if self._shutdown_event.is_set() or not self._wake_enabled:
-            return
-        if self._wake_thread is not None and self._wake_thread.is_alive():
-            return
-
-        session_stop = threading.Event()
-        self._wake_session_stop = session_stop
-        self._wake_thread = threading.Thread(
-            target=self._wake_loop_worker,
-            args=(session_stop,),
-            name="ze-wake-loop",
-            daemon=True,
+            label = "Pensando..."
+        self._emit_event(
+            "chat_progress",
+            {"request_id": req_id, "stage": stage, "label": label},
         )
-        self._wake_thread.start()
 
-    def _stop_wake_worker(self, wait_timeout: float = 1.2) -> None:
-        stop_evt = self._wake_session_stop
-        worker = self._wake_thread
-        if stop_evt is not None:
-            stop_evt.set()
-        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
-            worker.join(timeout=wait_timeout)
-        if self._wake_thread is worker:
-            self._wake_thread = None
-            self._wake_session_stop = None
+    def _execute_turn_worker(
+        self,
+        turn_seq: int,
+        req_id: str,
+        text: str,
+        speak_reply: bool,
+        session_id: str | None = None,
+    ) -> None:
+        watchdog = threading.Timer(
+            CHAT_WORKER_TIMEOUT_SEC,
+            self._on_turn_timeout,
+            args=(turn_seq, req_id, session_id),
+        )
+        watchdog.daemon = True
+        watchdog.start()
 
-    def _wake_loop_worker(self, session_stop: threading.Event) -> None:
-        log.info("Loop de wake word em segundo plano iniciado.")
         try:
-            while not self._shutdown_event.is_set() and not session_stop.is_set():
-                with self._mic_lock:
-                    if self._shutdown_event.is_set() or session_stop.is_set():
-                        break
-                    command = self.voice.listen_for_wake_and_command(
-                        stop_event=session_stop,
-                        on_wake=lambda: self._ui(self._set_status, "Ouvindo..."),
-                    )
+            if not self._is_turn_current(turn_seq):
+                return
+            self._set_status("thinking")
+            self._emit_turn_progress(turn_seq, req_id, "thinking", "")
 
-                if command is None:
-                    break
-                if not command.strip():
-                    self._ui(self._set_status, "Pronto")
-                    continue
-
-                self._ui(self._append_message, "user", command)
-                self._process_command_worker(command, is_voice=True)
-        except Exception as exc:
-            log.exception("Erro na escuta wake word em segundo plano")
-            self._wake_enabled = False
-            self._ui(self._wake_var.set, False)
-            self._ui(self._set_status, "Pronto")
-            self._ui(self._update_tray_visuals)
-            self._ui(
-                self._append_message,
-                "system",
-                f'Escuta "Ei Zé" desativada por erro de áudio: {type(exc).__name__}: {exc}',
+            reply = self.brain.process(
+                text,
+                is_voice=speak_reply,
+                on_progress=lambda stage, detail: self._emit_turn_progress(turn_seq, req_id, stage, detail),
             )
+            if not self._is_turn_current(turn_seq):
+                return
+
+            now_str = _now_time()
+            if reply.route == "cancelled":
+                self._record_assistant_message(session_id, req_id, "Ação cancelada.", now_str, status="cancelled")
+                self._emit_event(
+                    "chat_cancelled",
+                    {"request_id": req_id, "text": "Ação cancelada.", "time": now_str},
+                )
+                return
+
+            if reply.route == "error":
+                err_msg = reply.text or "Falha ao obter resposta do provedor de IA."
+                self._record_assistant_message(session_id, req_id, err_msg, now_str, status="error")
+                self._emit_event(
+                    "chat_error",
+                    {"request_id": req_id, "error": err_msg, "time": now_str},
+                )
+                return
+
+            answer_text = (reply.text or "").strip()
+            if not answer_text:
+                if not speak_reply:
+                    err_msg = "O modelo não retornou conteúdo para esta mensagem."
+                    self._record_assistant_message(session_id, req_id, err_msg, now_str, status="error")
+                    self._emit_event(
+                        "chat_error",
+                        {"request_id": req_id, "error": err_msg, "time": now_str},
+                    )
+                return
+
+            active_info = self.brain.get_active_model()
+            model_tag = (
+                "Local · 0 LLM"
+                if reply.route in {"local", "cache"}
+                else str(active_info.get("model") or reply.route)
+            )
+
+            self._record_assistant_message(session_id, req_id, answer_text, now_str, model=model_tag, status="ok")
+            self._emit_event(
+                "chat_response",
+                {
+                    "request_id": req_id,
+                    "text": answer_text,
+                    "time": now_str,
+                    "model": model_tag,
+                    "route": reply.route,
+                },
+            )
+
+            if speak_reply and self.voice.tts.enabled and self._is_turn_current(turn_seq):
+                self._set_status("speaking")
+                self.voice.speak(answer_text)
+
+            if reply.should_exit and self._window is not None and self._is_turn_current(turn_seq):
+                self._window.destroy()
+        except Exception as exc:
+            log.exception("Exceção não tratada ao processar comando (%s)", req_id)
+            if self._is_turn_current(turn_seq):
+                err_msg = f"Erro interno ao processar o pedido ({type(exc).__name__}): {exc}"
+                now_str = _now_time()
+                self._record_assistant_message(session_id, req_id, err_msg, now_str, status="error")
+                self._emit_event(
+                    "chat_error",
+                    {"request_id": req_id, "error": err_msg, "time": now_str},
+                )
         finally:
-            log.info("Loop de wake word encerrado.")
+            watchdog.cancel()
+            should_reset_status = False
+            with self._turn_lock:
+                if self._turn_seq == turn_seq:
+                    self._active_request_id = None
+                    self._is_busy = False
+                    should_reset_status = not self._is_shutting_down
+            if should_reset_status:
+                self._set_status(self._idle_status())
 
     # ------------------------------------------------------------------
-    # Confirmação segura para ações destrutivas (compatível com pythonw)
+    # Ditado Manual com RMS ao vivo (~15 FPS) + Escuta "Ei Zé"
+    # ------------------------------------------------------------------
+    def is_wake_active(self) -> bool:
+        t = self._wake_thread
+        return bool(t is not None and t.is_alive() and not self._wake_stop.is_set())
+
+    def toggle_wake_listening(self) -> dict[str, Any]:
+        if self.is_wake_active():
+            self._stop_wake_loop()
+            active = False
+        else:
+            self._start_wake_loop()
+            active = True
+        self._wake_desired = active
+        update_settings_section("voice", {"wake_on_startup": active})
+        if not self._is_busy and not self._recording_manual:
+            self._set_status("listening" if active else "ready")
+        return {"ok": True, "wake_active": active}
+
+    def _start_wake_loop(self) -> None:
+        with self._wake_lock:
+            if self.is_wake_active() or self._is_shutting_down:
+                return
+            self._wake_stop.clear()
+            self._wake_thread = threading.Thread(
+                target=self._wake_loop_worker,
+                name="ZeWakeWordLoop",
+                daemon=True,
+            )
+            self._wake_thread.start()
+
+    def _stop_wake_loop(self) -> None:
+        with self._wake_lock:
+            self._wake_stop.set()
+            thread = self._wake_thread
+            self._wake_thread = None
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _wake_loop_worker(self) -> None:
+        log.info("Loop de wake word em segundo plano iniciado.")
+        if not self._is_busy and not self._recording_manual:
+            self._set_status("listening")
+
+        while not self._wake_stop.is_set() and not self._is_shutting_down:
+            if self._is_busy or self._recording_manual:
+                self._wake_stop.wait(0.2)
+                continue
+            try:
+                cmd = self.voice.listen_for_wake_and_command(
+                    stop_event=self._wake_stop,
+                    on_wake=self._on_wake_detected,
+                )
+            except Exception as exc:
+                log.exception("Erro na escuta Ei Zé")
+                self._emit_event("toast", {"level": "error", "message": f"Microfone indisponível: {exc}"})
+                break
+
+            if self._wake_stop.is_set() or self._is_shutting_down or cmd is None:
+                break
+            clean = cmd.strip()
+            if not clean:
+                if not self._is_busy and not self._recording_manual:
+                    self._set_status("listening")
+                continue
+
+            allocated = self._allocate_turn()
+            if allocated is None:
+                continue
+            turn_seq, req_id = allocated
+            now_str = _now_time()
+            session_id = self._record_user_message(clean, now_str, "voice")
+            self._emit_event(
+                "chat_turn_started",
+                {
+                    "request_id": req_id,
+                    "user_text": clean,
+                    "time": now_str,
+                    "source": "voice",
+                },
+            )
+            self._execute_turn_worker(turn_seq, req_id, clean, speak_reply=True, session_id=session_id)
+
+        log.info("Loop de wake word encerrado.")
+        if not self._is_shutting_down and not self._is_busy and not self._recording_manual:
+            self._set_status("ready")
+
+    def _on_wake_detected(self) -> None:
+        self.voice.tts.play_chime(780.0, 0.09)
+        self._set_status("listening")
+
+    def _on_mic_level(self, rms_level: float) -> None:
+        if self._recording_manual and not self._dictation_cancel.is_set() and not self._is_shutting_down:
+            self._emit_event("voice_level", {"level": rms_level})
+
+    def start_voice_dictation(self) -> dict[str, Any]:
+        with self._turn_lock:
+            if self._recording_manual:
+                return self.finish_voice_dictation()
+            if self._is_busy:
+                return {"ok": False, "error": "Zé ocupado no momento. Clique em Parar antes de ditar."}
+            self._recording_manual = True
+            self._dictation_stop.clear()
+            self._dictation_cancel.clear()
+
+        self._emit_event("voice_dictation", {"state": "recording"})
+        threading.Thread(target=self._manual_voice_worker, name="ZeManualMic", daemon=True).start()
+        return {"ok": True, "recording": True}
+
+    def finish_voice_dictation(self) -> dict[str, Any]:
+        if not self._recording_manual:
+            return {"ok": False, "recording": False}
+        self._dictation_stop.set()
+        self._emit_event("voice_dictation", {"state": "transcribing"})
+        return {"ok": True, "recording": False, "transcribing": True}
+
+    def cancel_voice_dictation(self) -> dict[str, Any]:
+        self._dictation_cancel.set()
+        self._dictation_stop.set()
+        with self._turn_lock:
+            self._recording_manual = False
+        self._emit_event("voice_dictation", {"state": "idle"})
+        if not self._is_busy:
+            self._set_status(self._idle_status())
+        return {"ok": True, "cancelled": True}
+
+    def _manual_voice_worker(self) -> None:
+        was_wake_running = self.is_wake_active()
+        if was_wake_running:
+            self._stop_wake_loop()
+
+        transcript = ""
+        cancelled = False
+        try:
+            self._set_status("listening")
+            self.voice.tts.play_chime(740.0, 0.07)
+            wav = self.voice.listener.record_utterance(
+                max_duration_sec=45.0,
+                silence_duration_sec=4.0,
+                min_speech_duration_sec=0.20,
+                wait_for_speech_timeout_sec=15.0,
+                stop_event=self._dictation_stop,
+                cancel_event=self._dictation_cancel,
+                finalize_on_stop=True,
+                on_level=self._on_mic_level,
+                level_fps=15.0,
+                rms_threshold_override=max(0.006, self.config.vad_rms_threshold * 0.55),
+            )
+            cancelled = self._dictation_cancel.is_set() or self._is_shutting_down
+            if wav and not cancelled:
+                self._emit_event("voice_dictation", {"state": "transcribing"})
+                self._set_status("thinking")
+                raw_text = self.voice._transcribe_command(wav, context="ditado painel")
+                cancelled = self._dictation_cancel.is_set() or self._is_shutting_down
+                if not cancelled and raw_text and not is_whisper_hallucination(raw_text):
+                    woke, rem = extract_wake_command(raw_text, self.config.wake_words)
+                    candidate = rem if (woke and rem) else raw_text
+                    if not is_meaningless_utterance(candidate):
+                        transcript = candidate.strip()
+        except Exception as exc:
+            log.exception("Falha na captura de áudio sob demanda")
+            if not self._dictation_cancel.is_set():
+                self._emit_event("toast", {"level": "error", "message": f"Falha no microfone: {exc}"})
+        finally:
+            with self._turn_lock:
+                self._recording_manual = False
+            self._emit_event("voice_dictation", {"state": "idle"})
+
+        if transcript and not cancelled and not self._is_shutting_down:
+            allocated = self._allocate_turn()
+            if allocated is not None:
+                turn_seq, req_id = allocated
+                now_str = _now_time()
+                session_id = self._record_user_message(transcript, now_str, "voice")
+                self._emit_event(
+                    "chat_turn_started",
+                    {
+                        "request_id": req_id,
+                        "user_text": transcript,
+                        "time": now_str,
+                        "source": "voice",
+                    },
+                )
+                self._execute_turn_worker(turn_seq, req_id, transcript, speak_reply=True, session_id=session_id)
+        elif not cancelled and not self._is_shutting_down:
+            self._emit_event("toast", {"level": "info", "message": "Nenhuma fala clara detectada no microfone."})
+
+        if (was_wake_running or self._wake_desired) and not self._is_shutting_down:
+            self._start_wake_loop()
+        if not self._is_shutting_down and not self._is_busy:
+            self._set_status(self._idle_status())
+
+    # ------------------------------------------------------------------
+    # Confirmação de ações sensíveis no modal da UI
     # ------------------------------------------------------------------
     def ask_confirmation(self, action_summary: str) -> tuple[bool, str]:
-        """Exibe modal rápido de confirmação na UI thread e retorna (confirmado, motivo)."""
-        if self._closing or self._shutdown_event.is_set():
-            return False, "aplicativo encerrando"
+        if self._window is None or self._is_shutting_down:
+            return False, "janela encerrada"
 
+        req_id = uuid.uuid4().hex[:10]
         done = threading.Event()
-        result: dict[str, Any] = {"approved": False, "reason": "cancelado"}
+        holder = [False]
+        with self._confirm_lock:
+            self._pending_confirms[req_id] = (done, holder)
 
-        def _show_dialog() -> None:
-            self.show_from_tray()
-            dlg = ctk.CTkToplevel(self.root)
-            dlg.title("Confirmar Ação — Zé")
-            dlg.configure(fg_color=BG_APP)
-            dlg.resizable(False, False)
-            dlg.transient(self.root)
-            dlg.attributes("-topmost", True)
-            dlg.grab_set()
+        self._emit_event("confirm_request", {"id": req_id, "summary": action_summary})
+        approved = done.wait(timeout=45.0) and holder[0]
+        with self._confirm_lock:
+            self._pending_confirms.pop(req_id, None)
+        return (True, "confirmado na UI") if approved else (False, "cancelado na UI")
 
-            w, h = 360, 185
-            sw = dlg.winfo_screenwidth()
-            sh = dlg.winfo_screenheight()
-            dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
-
-            ctk.CTkLabel(
-                dlg,
-                text="Confirmar ação crítica",
-                font=ctk.CTkFont(size=14, weight="bold"),
-                text_color="#F59E0B",
-            ).pack(anchor="w", padx=16, pady=(14, 4))
-
-            ctk.CTkLabel(
-                dlg,
-                text=action_summary,
-                wraplength=328,
-                justify="left",
-                font=ctk.CTkFont(size=12),
-                text_color=TEXT_PRIMARY,
-            ).pack(anchor="w", padx=16, pady=(2, 14))
-
-            def _decide(approved: bool) -> None:
-                result["approved"] = approved
-                result["reason"] = "confirmado no painel" if approved else "cancelado no painel"
-                try:
-                    dlg.grab_release()
-                except Exception:
-                    pass
-                dlg.destroy()
-                done.set()
-
-            dlg.protocol("WM_DELETE_WINDOW", lambda: _decide(False))
-
-            btns = ctk.CTkFrame(dlg, fg_color="transparent")
-            btns.pack(fill="x", padx=16, pady=(0, 14))
-
-            ctk.CTkButton(
-                btns,
-                text="Cancelar",
-                width=100,
-                height=34,
-                fg_color=BG_ELEVATED,
-                hover_color="#262E3F",
-                command=lambda: _decide(False),
-            ).pack(side="left")
-
-            ctk.CTkButton(
-                btns,
-                text="Confirmar",
-                height=34,
-                fg_color=DANGER,
-                hover_color=DANGER_HOVER,
-                font=ctk.CTkFont(size=12, weight="bold"),
-                command=lambda: _decide(True),
-            ).pack(side="right", fill="x", expand=True, padx=(10, 0))
-
-        self._ui(_show_dialog)
-        done.wait(timeout=45.0)
-        return bool(result["approved"]), str(result["reason"])
+    def resolve_confirmation(self, request_id: str, approved: bool) -> dict[str, Any]:
+        with self._confirm_lock:
+            entry = self._pending_confirms.get(request_id)
+            if entry is not None:
+                event, holder = entry
+                holder[0] = bool(approved)
+                event.set()
+        return {"ok": True}
 
     # ------------------------------------------------------------------
-    # Bandeja do Windows (pystray) e Ciclo de Vida
+    # Ciclo de vida da janela pywebview e desligamento limpo
     # ------------------------------------------------------------------
-    def _start_tray_icon(self) -> None:
-        menu = pystray.Menu(
-            pystray.MenuItem("Abrir Painel", self._tray_open, default=True),
-            pystray.MenuItem(
-                lambda _item: 'Pausar Voz ("Ei Zé")' if self._wake_enabled else 'Ativar Voz ("Ei Zé")',
-                self._tray_toggle_voice,
-            ),
-            pystray.MenuItem(
-                "Desativar Modo Faz Tudo",
-                self._tray_disable_full_control,
-                enabled=lambda _item: self._full_control_active,
-            ),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Sair do Zé", self._tray_exit),
-        )
-        self._tray_icon = pystray.Icon(
-            "ze_assistant",
-            _create_tray_icon_image(listening=self._wake_enabled),
-            "Zé — Assistente IA",
-            menu=menu,
-        )
-        self._tray_thread = threading.Thread(
-            target=self._run_tray_icon,
-            name="ze-tray",
-            daemon=True,
-        )
-        self._tray_thread.start()
+    def _on_window_loaded(self) -> None:
+        self._window_ready.set()
+        if self._auto_connect_mcp and not self._is_shutting_down:
+            self._run_mcp_transition(True, is_startup=True)
 
-    def _run_tray_icon(self) -> None:
-        try:
-            if self._tray_icon is not None:
-                self._tray_icon.run()
-        except Exception:
-            log.exception("Erro no ícone da bandeja (pystray)")
+        if self._wake_desired and not self._is_shutting_down:
+            self._start_wake_loop()
 
-    def _update_tray_visuals(self) -> None:
-        icon = self._tray_icon
-        if icon is None:
-            return
-        try:
-            icon.icon = _create_tray_icon_image(listening=self._wake_enabled)
-            icon.update_menu()
-        except Exception:
-            pass
+    def shutdown(self) -> None:
+        """Encerra threads de voz, fila de eventos, MCP e clientes HTTP de forma idempotente."""
+        with self._shutdown_lock:
+            if self._is_shutting_down:
+                return
+            self._is_shutting_down = True
 
-    def _tray_open(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-        self._ui(self.show_from_tray)
+        log.info("[Zé UI] Encerrando aplicativo desktop...")
+        self._window_ready.set()
+        self._dictation_cancel.set()
+        self._dictation_stop.set()
+        self._wake_stop.set()
+        self._event_queue.put(None)
 
-    def _tray_toggle_voice(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-        self._ui(self.set_wake_listening, not self._wake_enabled)
+        with self._turn_lock:
+            self._turn_seq += 1
+            self._active_request_id = None
+            self._is_busy = False
+            self._recording_manual = False
 
-    def _tray_disable_full_control(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-        self._ui(self.set_full_control_async, False)
+        self._abort_pending_confirmations(emit=False)
 
-    def _tray_exit(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-        self._ui(self.quit_app)
+        self.voice.tts.stop()
+        self.brain.abort_current_action()
+        self._stop_wake_loop()
 
-    def hide_to_tray(self) -> None:
-        """Oculta a janela na bandeja do Windows sem encerrar o Zé."""
-        if self._closing:
-            return
-        try:
-            self.root.withdraw()
-        except Exception:
-            pass
-
-    def show_from_tray(self) -> None:
-        """Restaura o painel para a frente com foco."""
-        if self._closing:
-            return
-        try:
-            self.root.deiconify()
-            self.root.state("normal")
-            self.root.lift()
-            if not self._is_pinned:
-                self.root.attributes("-topmost", True)
-                self.root.after(120, lambda: self._safe_run_ui(self.root.attributes, "-topmost", False))
-            self.root.focus_force()
-            self._input_entry.focus_set()
-        except Exception:
-            pass
-
-    def _shutdown_full_control_async(self) -> None:
-        if not (self._full_control_active or getattr(self.brain, "full_control_mode", False)):
-            return
-        self._full_control_active = False
-
-        def _cleanup() -> None:
-            with self._full_control_lock:
-                try:
-                    self.brain.disable_full_control_mode()
-                except Exception:
-                    log.exception("Erro ao encerrar Modo Faz Tudo na saída")
-
-        t = threading.Thread(target=_cleanup, name="ze-full-control-shutdown", daemon=True)
-        self._mcp_shutdown_thread = t
-        t.start()
-
-    def quit_app(self) -> None:
-        """Encerra com segurança todas as threads, bandeja e janela."""
-        if self._closing:
-            return
-        self._closing = True
-        self._shutdown_event.set()
-        self._wake_enabled = False
-
-        self._shutdown_full_control_async()
-
-        if self._wake_session_stop is not None:
-            self._wake_session_stop.set()
-        if self._manual_record_stop is not None:
-            self._manual_record_stop.set()
-
-        try:
-            self.voice.tts.stop()
-        except Exception:
-            pass
-
-        if self._tray_icon is not None:
+        if hasattr(self.brain.toolkit, "mcp_bridge"):
             try:
-                self._tray_icon.stop()
-            except Exception:
-                pass
-            self._tray_icon = None
+                self.brain.toolkit.mcp_bridge.disconnect_all()
+            except Exception as exc:
+                log.debug("Erro em mcp_bridge.disconnect_all(): %s", exc)
 
         try:
-            self.root.quit()
-        except Exception:
-            pass
+            self.voice.close()
+        except Exception as exc:
+            log.debug("Erro ao fechar VoiceIO: %s", exc)
+
         try:
-            self.root.destroy()
-        except Exception:
-            pass
+            self.brain.close()
+        except Exception as exc:
+            log.debug("Erro ao fechar ZeBrain: %s", exc)
 
     def run(self) -> None:
-        """Inicia o painel, a mensagem inicial e o loop de eventos do Tkinter."""
-        active = self.brain.get_active_model()
-        mode_tag = "ATIVO" if self.live else "DRY-RUN"
-        self._append_message(
-            "ze",
-            "Zé pronto e conectado ao IA-HARD. Pode digitar, clicar em 🎙 ou chamar 'Ei Zé'.",
-            f"{mode_tag} · {active.get('provider_label', '')}",
+        index_file = WEB_UI_DIR / "index.html"
+        self._window = webview.create_window(
+            title="Zé IA",
+            url=index_file.as_uri(),
+            js_api=self._api,
+            width=1080,
+            height=720,
+            min_size=(760, 540),
+            resizable=True,
+            on_top=self._always_on_top,
+            background_color="#0A0A0C",
+            text_select=True,
         )
-        if not self.config.groq_api_key and not self.voice.text_mode:
-            self._append_message(
-                "system",
-                "GROQ_API_KEY não definida no .env — clique em ⚙ para configurar (STT Whisper usa Groq).",
-            )
-
-        if self._wake_enabled:
-            self._start_wake_worker()
-
-        # Auto-inicia o Modo Faz Tudo e conecta os servidores MCP em segundo plano sem travar a UI
-        self.root.after(0, lambda: self.set_full_control_async(True))
-
-        try:
-            self.root.mainloop()
-        finally:
-            self._closing = True
-            self._shutdown_event.set()
-            self._stop_wake_worker(wait_timeout=1.5)
-            if self._mcp_shutdown_thread is not None and self._mcp_shutdown_thread.is_alive():
-                self._mcp_shutdown_thread.join(timeout=3.0)
-            elif self._full_control_active or getattr(self.brain, "full_control_mode", False):
-                try:
-                    self.brain.disable_full_control_mode()
-                except Exception:
-                    log.exception("Erro ao desconectar MCP no encerramento")
-            if self._tray_icon is not None:
-                try:
-                    self._tray_icon.stop()
-                except Exception:
-                    pass
-                self._tray_icon = None
-            if self._on_shutdown is not None:
-                try:
-                    self._on_shutdown()
-                except Exception:
-                    log.exception("Erro no callback de encerramento do painel")
+        self._window.events.loaded += self._on_window_loaded
+        self._window.events.closed += self.shutdown
+        webview.start(debug=False)
+        self.shutdown()
 
 
 def run_ze_ui(
     config: ZeConfig,
     brain: ZeBrain,
     voice: VoiceIO,
-    live: bool = False,
     start_wake_listening: bool = True,
-    on_shutdown: Callable[[], None] | None = None,
-) -> ZeDesktopPanel:
-    """Factory helper para instanciar o painel (usado por ze_assistant/main.py)."""
-    return ZeDesktopPanel(
+) -> ZeDesktopApp:
+    """Instancia o controlador da janela nativa `Zé IA`."""
+    return ZeDesktopApp(
         config=config,
         brain=brain,
         voice=voice,
-        live=live,
         start_wake_listening=start_wake_listening,
-        on_shutdown=on_shutdown,
     )

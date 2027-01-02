@@ -77,14 +77,16 @@ def run_ze(
                 config=config,
                 brain=brain,
                 voice=voice,
-                live=live,
                 start_wake_listening=(not text_mode and not ptt_mode),
             )
             panel_ref.append(panel)
             panel.run()
         finally:
-            voice.close()
-            brain.close()
+            if panel_ref:
+                panel_ref[0].shutdown()
+            else:
+                voice.close()
+                brain.close()
             if start_agent_loop:
                 agent.stop_background_loop()
             logging.getLogger(__name__).info("[Zé] Encerrado (modo UI).")
@@ -172,7 +174,7 @@ def _release_single_instance_mutex(handle: int | None) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Assistente de voz Zé acoplado ao IA-HARD")
     parser.add_argument("--live", action="store_true", help="Inicia o IA-HARD fora do modo Dry-Run")
-    parser.add_argument("--ui", action="store_true", help="Inicia o painel desktop moderno com bandeja do Windows")
+    parser.add_argument("--ui", action="store_true", help="Inicia o aplicativo desktop Zé IA via pywebview")
     parser.add_argument("--text", action="store_true", help="Modo texto no terminal (sem microfone)")
     parser.add_argument("--ptt", action="store_true", help="Modo Push-to-Talk (aperte Enter para falar)")
     parser.add_argument("--no-tts", action="store_true", help="Desativa saída de voz (apenas texto)")

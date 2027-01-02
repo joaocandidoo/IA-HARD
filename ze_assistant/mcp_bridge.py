@@ -124,6 +124,12 @@ def ensure_mcp_config_file(config_path: Path | None = None) -> Path:
     return path
 
 
+def read_mcp_config_text(config_path: Path | None = None) -> str:
+    """Retorna o conteúdo textual atual de ``data/mcp_servers.json``."""
+    path = ensure_mcp_config_file(config_path)
+    return path.read_text(encoding="utf-8")
+
+
 def load_mcp_config(config_path: Path | None = None) -> dict[str, dict[str, Any]]:
     """Carrega e retorna o dicionário ``mcpServers`` de ``data/mcp_servers.json``."""
     path = ensure_mcp_config_file(config_path)
@@ -524,12 +530,44 @@ class MCPBridgeManager:
         with self._lock:
             connected = sorted(self._sessions.keys())
             tools = sorted(self._tool_registry.keys())
+            disk_servers = list(load_mcp_config(self.config_path).keys())
+            all_names: list[str] = []
+            for name in (*disk_servers, *self._configured_names, *connected, *self._errors.keys()):
+                if name and not name.startswith("_") and name not in all_names:
+                    all_names.append(name)
+
+            tools_by_server: dict[str, list[dict[str, str]]] = {n: [] for n in all_names}
+            for pref_name, (srv_name, orig_name, decl) in sorted(self._tool_registry.items()):
+                tools_by_server.setdefault(srv_name, []).append(
+                    {
+                        "name": orig_name,
+                        "prefixed": pref_name,
+                        "description": str(decl.get("description") or "").replace(f"[MCP:{srv_name}] ", "", 1),
+                    }
+                )
+
+            servers_detail = []
+            for srv_name in all_names:
+                is_conn = srv_name in self._sessions
+                err_msg = self._errors.get(srv_name, "")
+                status = "connected" if is_conn else ("error" if err_msg else "disconnected")
+                servers_detail.append(
+                    {
+                        "name": srv_name,
+                        "connected": is_conn,
+                        "status": status,
+                        "error": err_msg,
+                        "tools": tools_by_server.get(srv_name, []),
+                    }
+                )
+
             return {
                 "ok": True,
                 "active": self._active,
                 "config_path": str(self.config_path),
-                "configured_servers": list(self._configured_names),
+                "configured_servers": all_names,
                 "connected_servers": connected,
+                "servers": servers_detail,
                 "tool_count": len(tools),
                 "tools": tools,
                 "errors": dict(self._errors),

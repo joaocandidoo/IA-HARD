@@ -505,10 +505,24 @@ class EdgeTTSStreamer:
                     if chunk.get("type") == "audio":
                         buf.extend(chunk["data"])
                 if buf and not self._stop_flag.is_set():
-                    audio_queue.put(bytes(buf))
+                    while not self._stop_flag.is_set():
+                        try:
+                            audio_queue.put(bytes(buf), timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
         finally:
-            audio_queue.put(None)
-            player_thread.join(timeout=60.0)
+            if self._stop_flag.is_set():
+                while not audio_queue.empty():
+                    try:
+                        audio_queue.get_nowait()
+                    except queue.Empty:
+                        break
+            try:
+                audio_queue.put(None, timeout=0.5)
+            except queue.Full:
+                pass
+            player_thread.join(timeout=5.0)
 
     def _playback_worker(self, audio_queue: queue.Queue[bytes | None]) -> None:
         while True:
@@ -551,12 +565,20 @@ class EdgeTTSStreamer:
         winmm = ctypes.windll.winmm
         alias = f"ze_tts_{int(time.monotonic() * 1000) % 100000}"
         tmp_path = ""
+        status_buf = ctypes.create_unicode_buffer(64)
         try:
             with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
                 tmp.write(mp3_bytes)
                 tmp_path = tmp.name
             winmm.mciSendStringW(f'open "{tmp_path}" type mpegvideo alias {alias}', None, 0, None)
-            winmm.mciSendStringW(f"play {alias} wait", None, 0, None)
+            winmm.mciSendStringW(f"play {alias}", None, 0, None)
+            while not self._stop_flag.is_set():
+                res = winmm.mciSendStringW(f"status {alias} mode", status_buf, 64, None)
+                if res != 0 or status_buf.value.strip().lower() not in {"playing", "seeking"}:
+                    break
+                time.sleep(0.04)
+            if self._stop_flag.is_set():
+                winmm.mciSendStringW(f"stop {alias}", None, 0, None)
         finally:
             winmm.mciSendStringW(f"close {alias}", None, 0, None)
             if tmp_path and os.path.exists(tmp_path):
@@ -564,6 +586,14 @@ class EdgeTTSStreamer:
                     os.remove(tmp_path)
                 except OSError:
                     pass
+
+
+def _rms_to_ui_level(rms: float) -> float:
+    """Normaliza energia RMS bruta para escala perceptual [0.0, 1.0] para medidor visual."""
+    usable = max(0.0, float(rms) - 0.0025)
+    if usable <= 0.0:
+        return 0.0
+    return round(min(1.0, (usable / 0.11) ** 0.65), 3)
 
 
 class SoundDeviceListener:
@@ -586,18 +616,23 @@ class SoundDeviceListener:
         silence_duration_sec: float = 0.95,
         wait_for_speech_timeout_sec: float | None = None,
         stop_event: threading.Event | None = None,
+        cancel_event: threading.Event | None = None,
+        finalize_on_stop: bool = False,
+        on_level: Callable[[float], None] | None = None,
+        level_fps: float = 15.0,
         min_voiced_blocks: int | None = None,
         min_speech_duration_sec: float | None = None,
         rms_threshold_override: float | None = None,
     ) -> bytes | None:
-        """Aguarda início da fala (VAD RMS) e grava até silêncio ou limite de tempo. Retorna WAV em memória."""
+        """Aguarda início da fala (VAD RMS) e grava até silêncio, parada manual ou limite de tempo."""
         import sounddevice as sd
 
-        threshold = (
+        base_threshold = (
             max(0.002, float(rms_threshold_override))
             if rms_threshold_override is not None
             else self.rms_threshold
         )
+        threshold = min(base_threshold, 0.006) if finalize_on_stop else base_threshold
         self.last_threshold_used = threshold
         self.last_peak_rms = 0.0
         self.last_voiced_blocks = 0
@@ -617,6 +652,8 @@ class SoundDeviceListener:
             if min_voiced_blocks is not None
             else max(2, round(min_speech_sec / block_sec))
         )
+        level_interval = 1.0 / max(1.0, float(level_fps))
+        last_level_emit = 0.0
 
         pre_roll: deque[np.ndarray] = deque(maxlen=pre_roll_blocks)
         captured: list[np.ndarray] = []
@@ -645,7 +682,15 @@ class SoundDeviceListener:
             callback=_callback,
         ):
             while True:
+                if cancel_event and cancel_event.is_set():
+                    self.last_capture_status = "cancelled"
+                    self.last_peak_rms = peak_rms
+                    self.last_voiced_blocks = voiced_blocks
+                    return None
                 if stop_event and stop_event.is_set():
+                    if finalize_on_stop:
+                        self.last_capture_status = "stopped_manual"
+                        break
                     self.last_capture_status = "stopped"
                     self.last_peak_rms = peak_rms
                     self.last_voiced_blocks = voiced_blocks
@@ -661,13 +706,22 @@ class SoundDeviceListener:
                     return None
 
                 try:
-                    block = audio_q.get(timeout=0.15)
+                    block = audio_q.get(timeout=0.06)
                 except queue.Empty:
                     continue
 
                 rms = float(np.sqrt(np.mean((block.astype(np.float32) / 32768.0) ** 2)))
                 if rms > peak_rms:
                     peak_rms = rms
+
+                if on_level is not None:
+                    now_ts = time.monotonic()
+                    if (now_ts - last_level_emit) >= level_interval:
+                        last_level_emit = now_ts
+                        try:
+                            on_level(_rms_to_ui_level(rms))
+                        except Exception:
+                            log.debug("Falha ignorada no callback on_level", exc_info=True)
 
                 if not speaking:
                     pre_roll.append(block)

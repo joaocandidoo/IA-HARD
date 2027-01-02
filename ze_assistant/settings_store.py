@@ -17,7 +17,6 @@ USER_SETTINGS_PATH = DATA_DIR / "user_settings.json"
 _DEFAULT_VOICE: dict[str, Any] = {
     "wake_on_startup": True,
     "tts_enabled": True,
-    "tts_rate": 185,
     "muted": False,
 }
 _DEFAULT_PERSONALITY: dict[str, Any] = {"custom_instructions": ""}
@@ -63,14 +62,6 @@ def _coerce_bool(value: Any, default: bool) -> bool:
     return default
 
 
-def _coerce_rate(value: Any, default: int = 185) -> int:
-    try:
-        rate = int(value)
-    except (TypeError, ValueError):
-        return default
-    return max(80, min(rate, 320))
-
-
 def _sanitize_app_project(raw: Any) -> dict[str, str] | None:
     if not isinstance(raw, dict):
         return None
@@ -108,7 +99,6 @@ def _validate_settings(raw: Any) -> dict[str, Any]:
     voice = {
         "wake_on_startup": _coerce_bool(raw_voice.get("wake_on_startup"), defaults["voice"]["wake_on_startup"]),
         "tts_enabled": _coerce_bool(raw_voice.get("tts_enabled"), defaults["voice"]["tts_enabled"]),
-        "tts_rate": _coerce_rate(raw_voice.get("tts_rate"), defaults["voice"]["tts_rate"]),
         "muted": _coerce_bool(raw_voice.get("muted"), defaults["voice"]["muted"]),
     }
 
@@ -157,6 +147,19 @@ def save_settings(settings: dict[str, Any], path: Path | None = None) -> dict[st
     tmp_path.write_text(json.dumps(validated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp_path, target)
     return validated
+
+
+def update_settings_section(
+    section: str,
+    updates: dict[str, Any],
+    path: Path | None = None,
+) -> dict[str, Any]:
+    """Atualiza campos de uma seção de `user_settings.json` e persiste de forma atômica."""
+    settings = load_settings(path)
+    if section not in settings or not isinstance(settings[section], dict):
+        raise ValueError(f"Seção de configuração desconhecida: '{section}'.")
+    settings[section].update(updates)
+    return save_settings(settings, path)
 
 
 def upsert_app_project(entry: dict[str, Any], path: Path | None = None) -> dict[str, str]:
