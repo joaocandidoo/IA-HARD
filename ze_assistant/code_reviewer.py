@@ -31,6 +31,7 @@ from typing import Any
 import httpx
 
 from agent.config import DATA_DIR
+from agent.win32_native import hidden_subprocess_flags
 
 from .config import ZeConfig
 from .llm_providers import ProviderSpec, get_provider_manager
@@ -323,7 +324,7 @@ def _strip_code_fences(raw_text: str) -> str:
 def validate_code_file(path: Path) -> tuple[bool, str]:
     """Valida sintaxe após edição (``py_compile`` para ``.py``, ``node --check`` para ``.js``)."""
     ext = path.suffix.lower()
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    creationflags = hidden_subprocess_flags()
 
     if ext == ".py":
         proc = subprocess.run(

@@ -29,7 +29,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import sys
 import threading
 from contextlib import AsyncExitStack
@@ -37,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from agent.config import DATA_DIR
+from agent.win32_native import hidden_subprocess_flags
 
 log = logging.getLogger(__name__)
 
@@ -83,8 +83,7 @@ def _ensure_windows_no_window_patch() -> None:
     global _WINDOWS_NO_WINDOW_PATCHED
     if os.name != "nt" or _WINDOWS_NO_WINDOW_PATCHED:
         return
-    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    if not create_no_window:
+    if not hidden_subprocess_flags():
         return
     try:
         import anyio
@@ -92,8 +91,7 @@ def _ensure_windows_no_window_patch() -> None:
         orig_open_process = anyio.open_process
 
         async def _open_process_no_window(*args: Any, **kwargs: Any) -> Any:
-            flags = int(kwargs.get("creationflags") or 0)
-            kwargs["creationflags"] = flags | create_no_window
+            kwargs["creationflags"] = hidden_subprocess_flags(int(kwargs.get("creationflags") or 0))
             return await orig_open_process(*args, **kwargs)
 
         anyio.open_process = _open_process_no_window  # type: ignore[assignment]

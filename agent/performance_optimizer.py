@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import subprocess
@@ -19,9 +18,9 @@ from .win32_native import (
     NORMAL_PRIORITY_CLASS,
     _get_process_image_name,
     get_memory_info,
+    hidden_subprocess_flags,
     list_processes_for_ram_trim,
     run_command,
-    run_powershell,
     set_process_affinity,
     set_process_priority,
     trim_process_working_set,
@@ -285,8 +284,9 @@ class PerformanceOptimizer:
         run_command(["taskkill", "/F", "/IM", "explorer.exe"], timeout=8)
         time.sleep(0.5)
         try:
-            creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            creationflags = hidden_subprocess_flags(
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             )
             subprocess.Popen(
                 ["explorer.exe"],

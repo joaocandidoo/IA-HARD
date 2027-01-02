@@ -101,6 +101,14 @@ def is_admin() -> bool:
         return False
 
 
+def hidden_subprocess_flags(extra_flags: int = 0) -> int:
+    """Retorna creationflags com CREATE_NO_WINDOW no Windows para evitar piscar janelas de console."""
+    flags = int(extra_flags or 0)
+    if os.name != "nt":
+        return flags
+    return flags | int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
 def run_command(args: list[str], timeout: int = 10) -> tuple[bool, str, str]:
     """Executa um comando sem shell e devolve (sucesso, stdout, stderr)."""
     try:
@@ -112,6 +120,7 @@ def run_command(args: list[str], timeout: int = 10) -> tuple[bool, str, str]:
             errors="replace",
             timeout=timeout,
             check=False,
+            creationflags=hidden_subprocess_flags(),
         )
         return proc.returncode == 0, proc.stdout.strip(), proc.stderr.strip()
     except (OSError, subprocess.SubprocessError) as exc:

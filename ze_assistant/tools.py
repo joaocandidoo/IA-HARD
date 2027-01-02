@@ -26,13 +26,14 @@ from urllib.parse import parse_qs, quote, quote_plus, urlparse
 
 from agent.ai_engine import IAHardAgent
 from agent.config import DATA_DIR, PROTECTED_PROCESSES
-from agent.win32_native import is_admin, run_command, run_powershell
+from agent.win32_native import hidden_subprocess_flags, is_admin, run_command, run_powershell
 
 from .code_reviewer import CodeReviewer
 from .config import ZeConfig
 from .market_tv import MarketTVService
 from .mcp_bridge import MCPBridgeManager
 from .mcp_client import ObsidianMCPClient
+from .settings_store import find_app_project, load_settings
 
 log = logging.getLogger(__name__)
 
@@ -365,13 +366,12 @@ def _copy_to_windows_clipboard(text: str) -> tuple[bool, str]:
         pass
 
     try:
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         subprocess.run(
             ["clip.exe"],
             input=b"\xff\xfe" + text.encode("utf-16-le"),
             check=True,
             timeout=5,
-            creationflags=creationflags,
+            creationflags=hidden_subprocess_flags(),
         )
         return True, "clip"
     except Exception as exc:
@@ -1015,7 +1015,12 @@ class ZeToolkit:
 
         if not norm or norm in {"arquivos", "explorador", "explorador de arquivos", "explorer", "meus arquivos"}:
             try:
-                subprocess.Popen(["explorer.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen(
+                    ["explorer.exe"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=hidden_subprocess_flags(),
+                )
                 self.agent.storage.log_action("voice_tool", "open_path", "Abrir Explorador de Arquivos", "applied", "explorer.exe")
                 return {"ok": True, "path": "explorer.exe", "query": raw}
             except OSError as exc:
@@ -1153,7 +1158,6 @@ class ZeToolkit:
 
         try:
             if ps1_path.exists():
-                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 subprocess.Popen(
                     [
                         "powershell.exe",
@@ -1168,7 +1172,7 @@ class ZeToolkit:
                     cwd=str(candivest_dir),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    creationflags=creationflags,
+                    creationflags=hidden_subprocess_flags(),
                 )
                 target = str(ps1_path)
             elif cmd_path.exists():
@@ -1190,10 +1194,62 @@ class ZeToolkit:
         except OSError as exc:
             return {"ok": False, "error": f"Não consegui iniciar o Candivest: {exc}"}
 
+    def _launch_registered_app_project(self, item: dict[str, str]) -> dict[str, Any]:
+        """Abre um app/projeto cadastrado em `data/user_settings.json`."""
+        name = item.get("name") or item.get("id") or "projeto"
+        command = (item.get("command") or "").strip()
+        url = (item.get("url") or "").strip()
+        raw_path = (item.get("path") or "").strip()
+        cwd = str(Path(raw_path).expanduser()) if raw_path and Path(raw_path).expanduser().is_dir() else None
+
+        if command:
+            try:
+                subprocess.Popen(
+                    ["cmd", "/c", command],
+                    cwd=cwd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=hidden_subprocess_flags(),
+                )
+                if url:
+                    self._open_in_default_browser(url)
+                self.agent.storage.log_action(
+                    "voice_tool", "open_app", f"Abrir projeto cadastrado: {name}", "applied", command
+                )
+                return {
+                    "ok": True,
+                    "app": name,
+                    "target": command,
+                    "url": url,
+                    "spoken_text": f"Abrindo {name}.",
+                }
+            except OSError as exc:
+                return {"ok": False, "error": f"Não consegui executar '{name}': {exc}"}
+
+        if url:
+            res = self.open_url(url)
+            if res.get("ok"):
+                res["app"] = name
+                res["spoken_text"] = f"Abrindo {name}."
+            return res
+
+        if raw_path:
+            res = self.open_path(raw_path)
+            if res.get("ok"):
+                res["app"] = name
+                res["spoken_text"] = f"Abrindo {name}."
+            return res
+
+        return {"ok": False, "error": f"Projeto '{name}' não possui caminho, comando ou URL configurado."}
+
     def open_app(self, app_name: str) -> dict[str, Any]:
         raw = (app_name or "").strip()
         if not raw:
             return {"ok": False, "error": "Informe o nome do aplicativo ou caminho."}
+
+        registered = find_app_project(raw)
+        if registered is not None:
+            return self._launch_registered_app_project(registered)
 
         norm = _normalize_query(raw)
         if re.fullmatch(r"(?:abrir\s+)?(?:cand[ie]?n?\s*vest[ei]?|cand[ie]?n?\s*invest)", norm):
@@ -1226,6 +1282,7 @@ class ZeToolkit:
                         ["cmd", "/c", "start", "", target],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
+                        creationflags=hidden_subprocess_flags(),
                     )
             self.agent.storage.log_action("voice_tool", "open_app", f"Abrir {raw}", "applied", f"Alvo: {target}")
             return {"ok": True, "app": raw, "target": target}
@@ -1559,6 +1616,10 @@ class ZeToolkit:
                 repos.append(candidate.resolve())
 
         _add_if_repo(Path.cwd())
+        for item in load_settings().get("apps_projects") or []:
+            raw_p = (item.get("path") or "").strip()
+            if raw_p:
+                _add_if_repo(Path(raw_p).expanduser())
         if desktop.exists():
             try:
                 for child in sorted(desktop.iterdir()):
